@@ -1,35 +1,79 @@
-# Independent Credentialed Asset Inventory Scanner
+# Inventory Scanner
 
-Standalone credentialed asset/software inventory collector for Linux over SSH and Windows over WinRM. It intentionally has no CVE, NVD, CPE, CVSS, KEV or vulnerability-management dependency.
+Inventory Scanner collects hardware and software inventory from Linux hosts over SSH and Windows hosts over WinRM. Use the web interface to register hosts, run scans on demand or on a schedule, review changes, and export inventory for manual import into CVE-Monitor.
 
-## Run
+| Platform | Connection | Examples of collected data |
+| --- | --- | --- |
+| Linux | SSH with a password or private key | System information and packages from dpkg, RPM, or APK |
+| Windows | WinRM with a password | System information, installed applications, Windows features, services, and updates |
 
-1. Copy `.env.example` to `.env`.
-2. Generate a 32-byte URL-safe base64 key, for example:
-   `python -c "import os,base64; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"`
-3. Put the generated value in `CREDENTIAL_ENCRYPTION_KEY` and set `API_TOKEN`.
-4. Start: `docker compose up --build`.
-5. API: `http://localhost:8000/docs`; frontend: `http://localhost:3000`.
+The scanner uses read-only collection commands. When a host is unreachable or authentication fails, its last successful inventory is preserved.
 
-## Credential types
+## Quick start
 
-- `ssh_password`
-- `ssh_private_key` (the secret is the private-key material)
-- `winrm_password`
+You need Docker with the Compose plugin, Python 3 to generate local secrets, and network access from the scanner to the SSH or WinRM endpoints of the hosts you want to inventory.
 
-The API never returns encrypted secrets. Scan failures retain the last successful inventory; an unreachable/authentication failure never marks software as removed.
+Copy the environment template if you are setting up the project for the first time.
 
-## Tests
+```sh
+cp .env.example .env
+python3 -c 'import secrets; print("API_TOKEN=" + secrets.token_urlsafe(32))'
+python3 -c 'import base64, secrets; print("CREDENTIAL_ENCRYPTION_KEY=" + base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())'
+```
 
-`cd backend && pytest -q`
+Set the two generated values in `.env`. Use `API_TOKEN` to sign in to the web interface or authenticate API requests with `Authorization: Bearer <API_TOKEN>`. The backend uses `CREDENTIAL_ENCRYPTION_KEY` to encrypt stored SSH and WinRM credentials. Keep the key available when restarting the scanner or restoring its database. [Security details](docs/security.md)
 
+```sh
+docker compose up --build -d
+docker compose ps
+```
 
-## JSON export
+Compose starts PostgreSQL, the FastAPI backend, and the React interface served by Nginx. The backend applies database migrations at startup, and PostgreSQL stores data in a named volume. [Architecture and scan queue](docs/architecture.md)
 
-Use **Inventory Export** to download a validated JSON attachment for
-manual import into CVE-Monitor. See the [file format, schema and example](docs/cve-monitor-integration.md).
+| Service | Local address |
+| --- | --- |
+| Web interface | <http://localhost:3000> |
+| API documentation | <http://localhost:8000/docs> |
+| API health | <http://localhost:8000/health> |
+| Database readiness | <http://localhost:8000/ready> |
 
-Verify the React build with `npm run build` from `frontend`. With the application
-running behind Nginx, run `node --env-file=.env --test frontend/tests/export-nginx.test.mjs`
-from the repository root to verify the attachment. Set `INVENTORY_TEST_URL` to
-override the default local address.
+## Run your first scan
+
+1. Sign in to the web interface with your `API_TOKEN`.
+2. In **Credentials**, create an entry for your host. Use `ssh_password` or `ssh_private_key` for Linux, or `winrm_password` for Windows. For `ssh_private_key`, provide the contents of the private key.
+3. In **Assets**, add the host and select its credential. Start a scan from the asset list.
+4. In **Scans**, check the job status and collector results. Open **Inventory** to review the collected software and changes.
+
+## Export inventory
+
+Open **Inventory Export** to download a schema-validated JSON file for manual import into CVE-Monitor. The file uses inventory schema version `1.0`. [Export contract](docs/cve-monitor-integration.md) · [JSON Schema](docs/schemas/inventory-export-1.0.json) · [Example export](docs/examples/inventory-export-1.0.json)
+
+## Development and tests
+
+Run the backend suite with Python 3.12.
+
+```sh
+cd backend
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m pytest -q
+```
+
+To include the PostgreSQL integration tests, set `TEST_DATABASE_URL` to a test database whose user can create schemas. [Integration test setup](docs/architecture.md#scan-jobs)
+
+Build the frontend with Node.js 22.
+
+```sh
+cd frontend
+npm install
+npm run build
+```
+
+With the Compose stack running, verify the export download through Nginx from the repository root.
+
+```sh
+node --env-file=.env --test frontend/tests/export-nginx.test.mjs
+```
+
+Set `INVENTORY_TEST_URL` if the web interface is available at an address other than `http://127.0.0.1:3000`.
