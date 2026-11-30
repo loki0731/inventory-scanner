@@ -1,0 +1,329 @@
+"""Run with TEST_DATABASE_URL pointing to a PostgreSQL test database."""
+
+import asyncio
+import os
+from pathlib import Path
+import sys
+from threading import Event
+from uuid import uuid4
+
+from alembic import command
+from alembic.config import Config
+from httpx import ASGITransport, AsyncClient
+import pytest
+from sqlalchemy import func, select, text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.api import assets, scans
+from app.connections.winrm import WinRMConnection
+from app.core.config import settings
+from app.db.models import Asset, InventorySnapshot, Scan
+from app.main import app
+from app.services import scan_queue as queue
+
+pytestmark = pytest.mark.skipif(
+    not os.environ.get("TEST_DATABASE_URL"), reason="TEST_DATABASE_URL is required",
+)
+BACKEND = Path(__file__).resolve().parents[1]
+
+
+def migrate(connection):
+    config = Config(str(BACKEND / "alembic.ini"))
+    config.attributes["connection"] = connection
+    command.upgrade(config, "head")
+
+
+@pytest.fixture
+async def postgres(monkeypatch):
+    url = os.environ["TEST_DATABASE_URL"]
+    schema = f"scan_test_{uuid4().hex}"
+    admin = create_async_engine(url)
+    options = {"server_settings": {"search_path": schema}}
+    database = create_async_engine(url, connect_args=options)
+    locks = create_async_engine(url, connect_args=options)
+    async with admin.begin() as conn:
+        await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+    try:
+        async with database.begin() as conn:
+            await conn.run_sync(migrate)
+        sessions = async_sessionmaker(database, expire_on_commit=False)
+        monkeypatch.setattr(queue, "SessionLocal", sessions)
+        monkeypatch.setattr(queue, "scan_lock_engine", locks)
+        monkeypatch.setattr(queue, "_POLL_INTERVAL", 0.02)
+        yield sessions, locks, schema
+    finally:
+        await locks.dispose()
+        await database.dispose()
+        async with admin.begin() as conn:
+            await conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        await admin.dispose()
+
+
+async def add_asset(sessions):
+    async with sessions.begin() as db:
+        asset = Asset(hostname="inventory-test", ip_address="192.0.2.1", platform="windows")
+        db.add(asset)
+        await db.flush()
+        return asset.id
+
+
+async def read_scan(sessions, scan_id):
+    async with sessions() as db:
+        return await db.get(Scan, scan_id)
+
+
+async def test_concurrent_submission_and_workers(postgres, monkeypatch):
+    sessions, _, _ = postgres
+    asset_id = await add_asset(sessions)
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def collect(scan_id, *_):
+        calls.append(scan_id)
+        started.set()
+        await release.wait()
+        return queue.ScanResult("SUCCESS", payload={"software": []})
+
+    monkeypatch.setattr(queue, "collect_scan", collect)
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test",
+        headers={"Authorization": f"Bearer {settings.api_token.get_secret_value()}"},
+    ) as client:
+        responses = await asyncio.gather(*(
+            client.post(f"/api/v1/assets/{asset_id}/scan") for _ in range(8)
+        ))
+    assert sorted(response.status_code for response in responses) == [202] + [409] * 7
+    scan_id = next(response.json()["scan_id"] for response in responses if response.status_code == 202)
+
+    workers = [asyncio.create_task(queue.process_next_scan(asyncio.Event())) for _ in range(4)]
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        with pytest.raises(queue.ActiveScanError):
+            await queue.create_scan(asset_id)
+        await queue.recover_scans()
+        assert (await read_scan(sessions, scan_id)).status == "RUNNING"
+    finally:
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(*workers), 5)
+
+    assert results.count(True) == 1
+    assert calls == [scan_id]
+    assert (await read_scan(sessions, scan_id)).status == "SUCCESS"
+    async with sessions() as db:
+        assert await db.scalar(select(func.count()).select_from(InventorySnapshot)) == 1
+
+
+async def test_claim_skips_a_row_locked_by_another_transaction(postgres):
+    sessions, locks, _ = postgres
+    first = await queue.create_scan(await add_asset(sessions))
+    second = await queue.create_scan(await add_asset(sessions))
+
+    async with sessions.begin() as db:
+        await db.get(Scan, first, with_for_update=True)
+        async with locks.begin() as lock:
+            claim = await asyncio.wait_for(queue.claim_scan(lock), 3)
+            assert claim.id == second
+    assert (await read_scan(sessions, first)).status == "QUEUED"
+
+
+async def test_cancel_queued_scan(postgres):
+    sessions, _, _ = postgres
+    asset_id = await add_asset(sessions)
+    scan_id = (await assets.manual_scan(asset_id)).scan_id
+    cancelled = await scans.cancel(scan_id)
+    assert cancelled.status == "CANCELLED"
+    assert cancelled.started_at is None
+    assert cancelled.finished_at is not None
+    assert not await queue.process_next_scan(asyncio.Event())
+    assert await queue.create_scan(asset_id) != scan_id
+
+
+@pytest.mark.parametrize("terminal", ["CANCELLED", "TIMEOUT"])
+async def test_drains_winrm_before_releasing_claim(postgres, monkeypatch, terminal):
+    sessions, _, _ = postgres
+    asset_id = await add_asset(sessions)
+    scan_id = await queue.create_scan(asset_id)
+    started, closing = asyncio.Event(), asyncio.Event()
+    release, operation_done, closed = Event(), Event(), Event()
+    loop = asyncio.get_running_loop()
+    conn = WinRMConnection("192.0.2.1", 5985, "test-user", "test-secret", timeout=10)
+    conn.runspace = object()
+    conn._connected = True
+
+    def run_sync(_command):
+        loop.call_soon_threadsafe(started.set)
+        if not release.wait(10):
+            raise RuntimeError("test did not release WinRM")
+        operation_done.set()
+        return "finished"
+
+    def close_sync():
+        if operation_done.is_set():
+            closed.set()
+
+    async def collect(*_):
+        try:
+            await conn.run("inventory")
+            return queue.ScanResult("SUCCESS")
+        finally:
+            closing.set()
+            await conn.close()
+
+    monkeypatch.setattr(conn, "_run_sync", run_sync)
+    monkeypatch.setattr(conn, "_close_sync", close_sync)
+    monkeypatch.setattr(queue, "collect_scan", collect)
+    monkeypatch.setattr(settings, "scan_timeout", 0.5 if terminal == "TIMEOUT" else 10)
+
+    worker = asyncio.create_task(queue.process_next_scan(asyncio.Event()))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        if terminal == "CANCELLED":
+            assert (await scans.cancel(scan_id)).status == "RUNNING"
+        await asyncio.wait_for(closing.wait(), 3)
+        await queue.recover_scans()
+        assert (await read_scan(sessions, scan_id)).status == "RUNNING"
+        assert not closed.is_set()
+        with pytest.raises(queue.ActiveScanError):
+            await queue.create_scan(asset_id)
+    finally:
+        release.set()
+        await asyncio.wait_for(worker, 5)
+
+    scan = await read_scan(sessions, scan_id)
+    assert scan.status == terminal
+    assert scan.finished_at is not None
+    assert closed.is_set()
+    assert await queue.create_scan(asset_id) != scan_id
+
+
+async def test_recovers_after_worker_process_exits(postgres, monkeypatch):
+    sessions, _, schema = postgres
+    restart_id = await queue.create_scan(await add_asset(sessions))
+    cancel_id = await queue.create_scan(await add_asset(sessions))
+    script = """
+import asyncio
+import os
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from app.services import scan_queue as queue
+
+async def crash():
+    db = create_async_engine(
+        os.environ["TEST_DATABASE_URL"],
+        connect_args={"server_settings": {"search_path": os.environ["TEST_SCAN_SCHEMA"]}},
+    )
+    queue.SessionLocal = async_sessionmaker(db, expire_on_commit=False)
+    async with db.begin() as first, db.begin() as second:
+        assert await queue.claim_scan(first) is not None
+        scan = await queue.claim_scan(second)
+        assert scan is not None
+        await queue.cancel_scan(scan.id)
+        os._exit(0)
+
+asyncio.run(crash())
+"""
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", script, cwd=BACKEND,
+        env={**os.environ, "TEST_SCAN_SCHEMA": schema},
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        _, errors = await asyncio.wait_for(process.communicate(), 10)
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    assert process.returncode == 0, errors.decode()
+    assert (await read_scan(sessions, restart_id)).status == "RUNNING"
+    assert (await read_scan(sessions, cancel_id)).status == "RUNNING"
+
+    async with asyncio.timeout(3):
+        while True:
+            await queue.recover_scans()
+            recovered = await read_scan(sessions, restart_id)
+            cancelled = await read_scan(sessions, cancel_id)
+            if recovered.status == "QUEUED" and cancelled.status == "CANCELLED":
+                break
+            await asyncio.sleep(0.02)
+
+    assert recovered.started_at is None
+    assert cancelled.finished_at is not None
+
+    async def collect(scan_id, *_):
+        assert scan_id == restart_id
+        return queue.ScanResult("SUCCESS")
+
+    monkeypatch.setattr(queue, "collect_scan", collect)
+    assert await queue.process_next_scan(asyncio.Event())
+    assert (await read_scan(sessions, restart_id)).status == "SUCCESS"
+
+
+async def test_persistence_failure_rolls_back_snapshot_and_finishes_job(postgres, monkeypatch):
+    sessions, _, _ = postgres
+    scan_id = await queue.create_scan(await add_asset(sessions))
+    persist = queue.save_inventory
+
+    async def collect(*_):
+        return queue.ScanResult("SUCCESS", payload={"software": []})
+
+    async def fail_after_writing(db, scan, asset, payload):
+        await persist(db, scan, asset, payload)
+        await db.flush()
+        raise RuntimeError("simulated persistence failure")
+
+    monkeypatch.setattr(queue, "collect_scan", collect)
+    monkeypatch.setattr(queue, "save_inventory", fail_after_writing)
+    assert await queue.process_next_scan(asyncio.Event())
+    assert (await read_scan(sessions, scan_id)).status == "FAILED"
+    async with sessions() as db:
+        assert await db.scalar(select(func.count()).select_from(InventorySnapshot)) == 0
+
+
+async def test_lifespan_runs_queued_job_and_drains_worker_on_shutdown(postgres, monkeypatch):
+    sessions, _, _ = postgres
+    scan_id = await queue.create_scan(await add_asset(sessions))
+    started, cleaned_up = asyncio.Event(), asyncio.Event()
+
+    async def collect(*_):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cleaned_up.set()
+
+    monkeypatch.setattr(queue, "collect_scan", collect)
+    monkeypatch.setattr(settings, "max_concurrent_scans", 1)
+    async with asyncio.timeout(5):
+        async with app.router.lifespan_context(app):
+            await started.wait()
+            assert (await read_scan(sessions, scan_id)).status == "RUNNING"
+
+    assert cleaned_up.is_set()
+    requeued = await read_scan(sessions, scan_id)
+    assert requeued.status == "QUEUED"
+    assert requeued.started_at is None
+
+
+async def test_migration_handles_legacy_duplicates(postgres):
+    sessions, locks, _ = postgres
+    asset_id = await add_asset(sessions)
+
+    def downgrade(connection):
+        config = Config(str(BACKEND / "alembic.ini"))
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0005_schema_v2")
+
+    async with locks.begin() as conn:
+        await conn.run_sync(downgrade)
+        await conn.execute(
+            text("INSERT INTO scans (asset_id, status) VALUES (:asset_id, 'QUEUED'), "
+                 "(:asset_id, 'RUNNING'), (:asset_id, 'QUEUED')"),
+            {"asset_id": asset_id},
+        )
+        await conn.run_sync(migrate)
+
+    async with sessions() as db:
+        jobs = (await db.scalars(select(Scan).order_by(Scan.id))).all()
+        assert [job.status for job in jobs] == ["FAILED", "RUNNING", "FAILED"]
+        assert all(job.finished_at for job in jobs if job.status == "FAILED")
+    await queue.recover_scans()
+    assert (await read_scan(sessions, jobs[1].id)).status == "QUEUED"

@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "export_id": "86950b66-0208-4e05-8b38-42d9e54a8f2c",
+  "exported_at": "2026-11-30T12:00:00Z",
+  "source": "inventory-scanner",
+  "assets": [
+    {
+      "asset_id": "7b407f5a-dce5-5902-89b6-bfe96d7093e5",
+      "hostname": "linux-example",
+      "ip_address": "192.0.2.12",
+      "platform": "linux",
+      "os": {
+        "name": "Debian GNU/Linux 12", "product_name": null, "edition": null, "display_version": null,
+        "version": "12", "full_version": null, "build": null, "ubr": null,
+        "architecture": "x86_64", "distribution_id": "debian", "distribution_version": "12",
+        "kernel": "Linux 6.1.0-29-amd64"
+      },
+      "software": [
+        {
+          "software_id": "b260a082-f5ca-53c1-a168-54e00f2ae7b7",
+          "name": "openssl", "version": "3.0.15-1~deb12u1",
+          "raw_name": "openssl", "raw_version": "3.0.15-1~deb12u1",
+          "vendor": null, "architecture": "amd64", "source": "dpkg",
+          "package_manager": "dpkg", "package_type": "deb", "epoch": null,
+          "release": "1~deb12u1", "repository": null, "cpe": null, "purl": null,
+          "collection_status": "SUCCESS", "observation_status": "PRESENT",
+          "first_seen": "2026-11-30T11:55:00Z", "last_seen": "2026-11-30T11:55:00Z",
+          "evidence": {
+            "msi_product_code": null, "msi_package_code": null, "appx_package_full_name": null,
+            "appx_package_family_name": null, "winget_package_id": null, "source_package": "openssl",
+            "source_version": "3.0.15-1~deb12u1", "package_version": "3.0.15", "file_version": null
+          },
+          "observations": []
+        }
+      ],
+      "updates": [], "components": [], "snapshot_id": 41,
+      "last_scan": {"scan_id": 42, "status": "SUCCESS", "completed_at": "2026-11-30T11:55:00Z"},
+      "last_successful_detection_at": "2026-11-30T11:55:00Z", "completeness": "COMPLETE",
+      "collectors": [{"source": "dpkg", "collector": "linux.dpkg", "status": "SUCCESS", "scope": null}],
+      "errors": []
+    }
+  ]
+}

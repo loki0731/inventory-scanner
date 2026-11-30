@@ -1,0 +1,236 @@
+"""Manual file export integration tests against PostgreSQL."""
+import asyncio
+import json
+import os
+from pathlib import Path
+from uuid import UUID
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from jsonschema import Draft202012Validator, FormatChecker
+from sqlalchemy import update
+
+from app.core.config import settings
+from app.db.database import get_session
+from app.db.models import Asset, Credential, Software
+from app.domain.inventory import RawInventory, SoftwareItem
+from app.main import app
+from app.normalization.normalizer import normalize
+from app.services import inventory_export as exporter, scan_queue as queue
+from test_scan_queue_postgres import add_asset, postgres
+
+SCHEMA_PATH = Path(__file__).resolve().parents[2] / "docs/schemas/inventory-export-1.0.json"
+EXAMPLE = SCHEMA_PATH.parents[1] / "examples/inventory-export-1.0.json"
+BASE = "/api/v1/exports/inventory"
+requires_postgres = pytest.mark.skipif(
+    not os.environ.get("TEST_DATABASE_URL"), reason="TEST_DATABASE_URL is required",
+)
+
+
+@pytest.fixture
+async def client(postgres):
+    sessions, _, _ = postgres
+
+    async def session():
+        async with sessions() as db:
+            yield db
+
+    app.dependency_overrides[get_session] = session
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test",
+            headers={"Authorization": f"Bearer {settings.api_token.get_secret_value()}"},
+        ) as http:
+            yield http
+    finally:
+        del app.dependency_overrides[get_session]
+
+
+async def save_scan(monkeypatch, asset_id, *, version="1:3.1-2+deb12u1", partial=False):
+    raw = RawInventory()
+    raw.system.platform = "windows"
+    raw.system.hostname = "server-fixture"
+    raw.system.os_name = "Windows Server 2019"
+    raw.system.os_version = "10.0.17763"
+    raw.system.os_evidence = {"CurrentBuild": "17763", "UBR": 5936, "EditionID": "ServerDatacenter"}
+    raw.software.append(SoftwareItem(
+        "Криптография 🛡", version, source="dpkg", architecture="amd64",
+        evidence={"epoch": "1", "release": "2+deb12u1", "version": "3.1",
+                  "raw_record": {"secret": "INJECTED_COLLECTOR_SECRET"}},
+    ))
+    raw.updates.append({"kb": "KB5039217", "evidence": {"source": "Get-HotFix"}})
+    raw.features.append({"name": "Web-Server", "state": "Installed", "type": "Role"})
+    raw.coverage["dpkg"] = {"collector": "linux.dpkg", "status": "SUCCESS"}
+    if partial:
+        raw.coverage["msi"] = {"collector": "windows.msi", "status": "FAILED"}
+        raw.collector_errors.append({
+            "collector": "windows.msi", "error": "FAILED", "detail": "INJECTED_DIAGNOSTIC_SECRET",
+        })
+
+    async def collect(scan_id, _, started):
+        status = "PARTIAL_SUCCESS" if partial else "SUCCESS"
+        return queue.ScanResult(status, payload=normalize(raw, scan_id=scan_id, started_at=started, status=status))
+
+    monkeypatch.setattr(queue, "collect_scan", collect)
+    await queue.create_scan(asset_id)
+    assert await queue.process_next_scan(asyncio.Event())
+
+
+async def file_response(client, selection):
+    response = await client.post(BASE + "/download", json=selection)
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"] == "application/json"
+    assert response.headers["content-disposition"].startswith('attachment; filename="inventory-')
+    assert int(response.headers["content-length"]) == len(response.content)
+    schema = json.loads(SCHEMA_PATH.read_text())
+    Draft202012Validator(schema, format_checker=FormatChecker()).validate(response.json())
+    return response
+
+
+def test_schema_matches_models_and_validates_example():
+    schema = json.loads(SCHEMA_PATH.read_text())
+    Draft202012Validator.check_schema(schema)
+    assert {k: v for k, v in schema.items() if k != "$schema"} == exporter.InventoryExport.model_json_schema()
+    example = json.loads(EXAMPLE.read_text())
+    Draft202012Validator(schema, format_checker=FormatChecker()).validate(example)
+    assert exporter.InventoryExport.model_validate(example).assets
+
+
+@requires_postgres
+async def test_export_one_asset_unicode_secrets_partial_and_repeat(client, postgres, monkeypatch):
+    sessions, _, _ = postgres
+    asset_id = await add_asset(sessions)
+    async with sessions.begin() as db:
+        credential = Credential(name="INJECTED_CREDENTIAL_NAME", type="winrm_password", username="INJECTED_USERNAME",
+                                encrypted_secret="INJECTED_CREDENTIAL_SECRET")
+        db.add(credential)
+        await db.flush()
+        asset = await db.get(Asset, asset_id)
+        asset.credential_id = credential.id
+    await save_scan(monkeypatch, asset_id, partial=True)
+    async with sessions.begin() as db:
+        # An unverified legacy observation must survive the failed MSI source.
+        db.add(Software(asset_id=asset_id, name="Legacy App", version="unknown", source="msi",
+                        ecosystem="windows", architecture="unknown", active=True,
+                        observation_status="STALE", evidence={"password": "INJECTED_LEGACY_SECRET"}))
+    response = await file_response(client, {"asset_ids": [asset_id]})
+    assert "Криптография 🛡".encode() in response.content
+    assert b"INJECTED_" not in response.content
+    first = response.json()
+    second = (await file_response(client, {"asset_ids": [asset_id, asset_id]})).json()
+    assert first["export_id"] != second["export_id"]
+    assert first["assets"] == second["assets"]
+    entry = first["assets"][0]
+    assert UUID(entry["asset_id"])
+    assert entry["last_scan"]["status"] == "PARTIAL_SUCCESS"
+    assert entry["last_successful_detection_at"] is None
+    assert entry["completeness"] == "STALE"
+    assert entry["os"]["edition"] == "ServerDatacenter" and entry["os"]["ubr"] == 5936
+    assert entry["updates"][0]["kb"] == "KB5039217"
+    assert entry["components"][0]["role_type"] == "Role"
+    active, stale = entry["software"]
+    assert active["raw_version"] == active["version"] == "1:3.1-2+deb12u1"
+    assert active["release"] == "2+deb12u1" and active["cpe"] is None and active["purl"] is None
+    assert stale["version"] is None and stale["architecture"] is None and stale["observation_status"] == "STALE"
+    assert {row["source"] for row in entry["collectors"]} == {"msi", "dpkg"}
+    assert entry["errors"] == [{"collector": "windows.msi", "status": "FAILED"}]
+    preview = await client.post(BASE + "/preview", json={"asset_ids": [asset_id]})
+    assert preview.json() == {"assets": 1, "software": 2, "incomplete_assets": 1}
+
+
+@requires_postgres
+async def test_selected_all_os_filter_and_unknown_values(client, postgres):
+    sessions, _, _ = postgres
+    ids = [await add_asset(sessions) for _ in range(3)]
+    async with sessions.begin() as db:
+        await db.execute(update(Asset).where(Asset.id == ids[2]).values(platform="linux"))
+    selected = (await file_response(client, {"asset_ids": ids[:2]})).json()["assets"]
+    all_assets = (await file_response(client, {})).json()["assets"]
+    linux = (await file_response(client, {"platform": "linux"})).json()["assets"]
+    assert len(selected) == 2 and len(all_assets) == 3 and len(linux) == 1
+    assert selected == all_assets[:2]
+    assert linux[0]["os"] is None and linux[0]["last_scan"] is None
+    assert linux[0]["completeness"] == "UNKNOWN" and linux[0]["software"] == []
+    assert (await client.post(BASE + "/download", json={"asset_ids": [9999]})).status_code == 404
+    assert (await client.post(BASE + "/download", json={"snapshot_id": 1, "platform": "linux"})).status_code == 422
+    assert (await client.get("/api/v1/inventory/changes")).status_code == 404
+
+
+@requires_postgres
+async def test_historical_snapshot_isolated_from_newer_scan(client, postgres, monkeypatch):
+    sessions, _, _ = postgres
+    asset_id = await add_asset(sessions)
+    await save_scan(monkeypatch, asset_id)
+    page = (await client.get(BASE + "/snapshots", params={"asset_id": asset_id})).json()
+    snapshot_id = page["items"][0]["snapshot_id"]
+    await save_scan(monkeypatch, asset_id, version="2:3.2-1+deb12u2")
+    current = (await file_response(client, {"asset_ids": [asset_id]})).json()["assets"][0]
+    historical = (await file_response(client, {"snapshot_id": snapshot_id})).json()["assets"][0]
+    assert current["snapshot_id"] != historical["snapshot_id"]
+    assert current["last_scan"]["scan_id"] != historical["last_scan"]["scan_id"]
+    assert historical["software"][0]["version"] == "1:3.1-2+deb12u1"
+    assert current["software"][0]["version"] == "2:3.2-1+deb12u2"
+    assert current["software"][0]["software_id"] == historical["software"][0]["software_id"]
+
+
+@requires_postgres
+async def test_full_export_reads_one_postgres_snapshot(client, postgres, monkeypatch):
+    sessions, _, _ = postgres
+    first, second = [await add_asset(sessions) for _ in range(2)]
+    original = exporter.project_asset
+
+    async def project(db, row, *args):
+        document = await original(db, row, *args)
+        if row.id == first:
+            async with sessions.begin() as other:
+                await other.execute(update(Asset).where(Asset.id == second).values(hostname="Updated concurrently"))
+        return document
+
+    monkeypatch.setattr(exporter, "project_asset", project)
+    exported = (await file_response(client, {})).json()["assets"]
+    assert [item["hostname"] for item in exported] == ["inventory-test", "inventory-test"]
+    async with sessions() as db:
+        assert (await db.get(Asset, second)).hostname == "Updated concurrently"
+
+
+@requires_postgres
+async def test_large_file_deduplicates_and_rejects_when_over_limit(client, postgres, monkeypatch):
+    sessions, _, _ = postgres
+    asset_id = await add_asset(sessions)
+    async with sessions.begin() as db:
+        db.add_all([Software(asset_id=asset_id, name=f"package-{i}", version="1.0", source="rpm",
+                             ecosystem="system", architecture="x86_64") for i in range(1800)])
+        db.add(Software(asset_id=asset_id, name="PACKAGE-1", version="2.0", source="rpm",
+                        ecosystem="system", architecture="x86_64"))
+    response = await file_response(client, {})
+    assert len(response.content) > 1024 * 1024
+    software = response.json()["assets"][0]["software"]
+    assert len(software) == len({row["software_id"] for row in software}) == 1800
+    conflicting = next(row for row in software if row["name"] == "package-1")
+    assert conflicting["version"] is None and {row["version"] for row in conflicting["observations"]} == {"1.0", "2.0"}
+
+    monkeypatch.setattr(settings, "inventory_export_max_bytes", 24 * 1024)
+    oversized = await client.post(BASE + "/download", json={})
+    assert oversized.status_code == 413
+    assert "Content-Disposition" not in oversized.headers
+
+
+@requires_postgres
+async def test_old_snapshot_warns_current_export_but_remains_historically_complete(client, postgres, monkeypatch):
+    from datetime import datetime, timezone
+
+    from app.db.models import InventorySnapshot
+
+    sessions, _, _ = postgres
+    asset_id = await add_asset(sessions)
+    await save_scan(monkeypatch, asset_id)
+    async with sessions.begin() as db:
+        await db.execute(update(InventorySnapshot).where(InventorySnapshot.asset_id == asset_id).values(
+            collected_at=datetime(2001, 1, 1, tzinfo=timezone.utc),
+        ))
+    current = (await file_response(client, {})).json()["assets"][0]
+    archived = (await file_response(client, {"snapshot_id": current["snapshot_id"]})).json()["assets"][0]
+    assert current["completeness"] == "STALE"
+    assert current["software"][0]["observation_status"] == "STALE"
+    assert archived["completeness"] == "COMPLETE"
+    assert archived["software"][0]["observation_status"] == "PRESENT"

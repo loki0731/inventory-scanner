@@ -1,0 +1,85 @@
+"""FastAPI application for asset inventory and scan orchestration."""
+
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+from typing import Any, Dict
+
+from fastapi import FastAPI
+
+from app.api.assets import router as assets_router
+from app.api.credentials import router as credentials_router
+from app.api.scans import router as scans_router
+from app.api.inventory import router as inventory_router
+from app.api.inventory_export import router as inventory_export_router
+from app.api.dashboard import router as dashboard_router
+from app.api.audit import router as audit_router
+from app.core.config import settings
+from app.core.logging import configure_logging
+from app.db.database import engine, scan_lock_engine
+from app.scheduler.scheduler import start_scheduler, stop_scheduler
+from app.services.scan_queue import recover_abandoned_scans, scan_worker
+
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    configure_logging()
+    stopping = asyncio.Event()
+    try:
+        start_scheduler()
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(recover_abandoned_scans(stopping), name="scan-recovery")
+            for index in range(settings.max_concurrent_scans):
+                tasks.create_task(scan_worker(stopping), name=f"scan-worker-{index}")
+            try:
+                yield
+            finally:
+                stopping.set()
+                stop_scheduler()
+    finally:
+        await scan_lock_engine.dispose()
+        await engine.dispose()
+
+
+# Создание FastAPI приложения
+app = FastAPI(
+    title="Independent Credentialed Asset Inventory Scanner",
+    version="1.0.0",
+    description="Collect asset inventory from Linux over SSH and Windows over WinRM.",
+    lifespan=lifespan,
+)
+
+# Регистрация маршрутов
+routers = [
+    assets_router,
+    credentials_router,
+    scans_router,
+    inventory_router,
+    inventory_export_router,
+    dashboard_router,
+    audit_router,
+]
+
+for router in routers:
+    app.include_router(router)
+
+
+@app.get("/health", tags=["Health"])
+async def health() -> Dict[str, str]:
+    """Check whether the API process is running."""
+    return {"status": "ok"}
+
+
+@app.get("/ready", tags=["Health"])
+async def ready() -> Dict[str, str]:
+    """Check whether the API can connect to PostgreSQL."""
+    try:
+        async with engine.connect() as conn:
+            await conn.exec_driver_sql("SELECT 1")
+        logger.debug("Database health check passed")
+        return {"status": "ready"}
+    except Exception as e:
+        logger.error(f"Database health check failed: {e}", exc_info=True)
+        raise
