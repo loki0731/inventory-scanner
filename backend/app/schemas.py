@@ -138,10 +138,13 @@ class CredentialOut(BaseModel):
 
 
 class ScanOut(BaseModel):
+    target_hostname: str | None = None
+    target_ip: str | None = None
     id: int
     asset_id: int
     started_at: datetime | None
     finished_at: datetime | None
+    cancel_requested_at: datetime | None = None
     status: str
     error: str | None
     software_count: int

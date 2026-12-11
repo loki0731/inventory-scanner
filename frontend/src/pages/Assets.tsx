@@ -5,22 +5,22 @@ import { Asset } from '../types';
 import { useReload } from '../hooks/useReload';
 import { AssetTable } from '../components/assets/AssetTable';
 import { AssetModal } from '../components/assets/AssetModal';
-import { BulkScanModal } from '../components/assets/BulkScanModal';
 import { AssetDetails } from '../components/assets/AssetDetails';
 import { Loader } from '../components/common/Loader';
+import { Pagination } from '../components/common/Pagination';
+
+type Projects = { items: { name: string; count: number }[]; unassigned: number };
 
 export function Assets() {
   const navigate = useNavigate();
   const { id } = useParams();
-  const selectedAsset = id ? Number(id) : null;
-
   const [rows, setRows] = useState<Asset[]>([]);
   const [total, setTotal] = useState(0);
+  const [projects, setProjects] = useState<Projects>({ items: [], unassigned: 0 });
+  const [project, setProject] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [offset, setOffset] = useState(0);
-  const [grouped, setGrouped] = useState(false);
-  const [bulkOpen, setBulkOpen] = useState(false);
-  const limit = 100;
+  const [limit, setLimit] = useState(25);
   const [modal, setModal] = useState<Asset | null | false>(false);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState('');
@@ -28,84 +28,86 @@ export function Assets() {
 
   useEffect(() => {
     let current = true;
-    setLoading(true);
-    setErr('');
-    const params = new URLSearchParams({ q: search.trim(), limit: String(limit), offset: String(offset) });
-    api<{ items: Asset[]; total: number }>(`/assets?${params}`)
-      .then((response) => {
-        if (!current) return;
-        if (!response.items.length && offset) {
-          setOffset(Math.max(0, Math.floor((response.total - 1) / limit) * limit));
-          return;
-        }
-        setRows(response.items);
-        setTotal(response.total);
-      })
-      .catch((e) => { if (current) setErr(e.message); })
-      .finally(() => { if (current) setLoading(false); });
+    api<Projects>('/assets/projects').then((data) => {
+      if (current) setProjects(data);
+    }).catch((error) => { if (current) setErr(error.message); });
     return () => { current = false; };
-  }, [reload, search, offset]);
+  }, [reload]);
 
-  const byProject = new Map<string, Asset[]>();
-  if (grouped) {
-    for (const asset of rows) {
-      for (const project of asset.projects.length ? asset.projects : ['']) {
-        const members = byProject.get(project) || [];
-        members.push(asset);
-        byProject.set(project, members);
-      }
+  useEffect(() => {
+    let current = true;
+    setLoading(true);
+    const params = new URLSearchParams({ q: search.trim(), limit: String(limit), offset: String(offset) });
+    if (project !== null) params.set('project', project);
+    const timer = setTimeout(() => {
+      api<{ items: Asset[]; total: number }>(`/assets?${params}`)
+        .then((response) => {
+          if (!current) return;
+          if (!response.items.length && offset) {
+            setOffset(Math.max(0, Math.floor((response.total - 1) / limit) * limit));
+            return;
+          }
+          setRows(response.items);
+          setTotal(response.total);
+        })
+        .catch((error) => { if (current) setErr(error.message); })
+        .finally(() => { if (current) setLoading(false); });
+    }, search ? 180 : 0);
+    return () => { current = false; clearTimeout(timer); };
+  }, [reload, search, project, offset, limit]);
+
+  const chooseProject = (name: string | null) => { setProject(name); setOffset(0); };
+  async function remove(asset: Asset) {
+    if (!confirm(`Delete ${asset.hostname}?`)) return;
+    try {
+      await api(`/assets/${asset.id}`, { method: 'DELETE' });
+      bump();
+    } catch (error) {
+      setErr((error as Error).message);
     }
   }
-  const groups = grouped && byProject.size
-    ? [...byProject].sort(([a], [b]) => a.localeCompare(b))
-    : [['', rows] as const];
 
   return (
     <>
       <div className="page-head">
-        <div>
-          <h2>Assets <em>{total}</em></h2>
-          <p>Target machines and scan configuration.</p>
-        </div>
+        <h2>Assets</h2>
         <div className="actions">
           <button onClick={bump}>Refresh</button>
-          <button onClick={() => setBulkOpen(true)}>Scan IPs / CIDRs</button>
-          <button className="primary" onClick={() => setModal(null)}>＋ Add asset</button>
+          <button className="primary" onClick={() => setModal(null)}>Add asset</button>
         </div>
       </div>
+      {err && <div className="alert error" role="alert">{err}</div>}
+      <div className="asset-workspace">
+        <section className="panel project-panel" aria-label="Projects">
+          <h3>Projects</h3>
+          <div className="project-list">
+            <button type="button" aria-pressed={project === null} onClick={() => chooseProject(null)}>All assets</button>
+            {projects.items.map(({ name, count }) => (
+              <button type="button" key={name} title={name} aria-pressed={project === name} onClick={() => chooseProject(name)}>
+                <span>{name}</span><small>{count}</small>
+              </button>
+            ))}
+            <button type="button" aria-pressed={project === ''} onClick={() => chooseProject('')}>
+              <span>Unassigned</span><small>{projects.unassigned}</small>
+            </button>
+          </div>
+        </section>
 
-      {err && <div className="alert error">{err}</div>}
-
-      <section className="panel">
-        <div className="toolbar">
-          <input placeholder="Search hostname, IP, project, tag…" value={search} onChange={(e) => { setSearch(e.target.value); setOffset(0); }} />
-          <label><input type="checkbox" checked={grouped} onChange={(e) => setGrouped(e.target.checked)} /> Group by project</label>
-          <span>{rows.length ? offset + 1 : 0}–{offset + rows.length} of {total}</span>
-          <button disabled={offset === 0 || loading} onClick={() => setOffset(offset - limit)}>Previous</button>
-          <button disabled={offset + limit >= total || loading} onClick={() => setOffset(offset + limit)}>Next</button>
-        </div>
-        {loading ? (
-          <Loader />
-        ) : (
-          groups.map(([project, members]) => (
-            <div key={project}>
-              {grouped && members.length > 0 && <h3>{project || 'No project'}</h3>}
-              <AssetTable
-              rows={members}
-              onScan={async (id) => { await api(`/assets/${id}/scan`, { method: 'POST' }); bump(); }}
-              onEdit={(a) => setModal(a)}
-              onToggle={async (a) => { await api(`/assets/${a.id}/${a.enabled ? 'disable' : 'enable'}`, { method: 'POST' }); bump(); }}
-              onDelete={async (a) => { if (confirm(`Delete ${a.hostname}?`)) { await api(`/assets/${a.id}`, { method: 'DELETE' }); bump(); } }}
-              onInventory={(a) => navigate(`/inventory/${a.id}`)}
-              />
-            </div>
-          ))
-        )}
-      </section>
-
-      {bulkOpen && <BulkScanModal onClose={() => setBulkOpen(false)} onQueued={bump} />}
+        <section className="panel list-panel" aria-label="Asset list">
+          <div className="list-toolbar">
+            <h3>{project === null ? 'All assets' : project || 'Unassigned'}</h3>
+            <input type="search" aria-label="Search assets" placeholder="Search hostname, IP, project or tag" value={search}
+              onChange={(e) => { setSearch(e.target.value); setOffset(0); }} />
+          </div>
+          {loading ? <Loader /> : (
+            <AssetTable rows={rows} onEdit={setModal} onDelete={remove} onInventory={(a) => navigate(`/inventory/${a.id}`)} />
+          )}
+          <Pagination offset={offset} limit={limit} total={total} onPage={setOffset}
+            onLimit={(size) => { setLimit(size); setOffset(0); }} />
+        </section>
+      </div>
       {modal !== false && <AssetModal asset={modal} onClose={() => setModal(false)} onSaved={() => { setModal(false); bump(); }} />}
-      {selectedAsset && <AssetDetails id={selectedAsset} onClose={() => navigate('/assets')} />}
+      {id && <AssetDetails id={Number(id)} onClose={() => navigate('/assets')} />}
     </>
   );
 }

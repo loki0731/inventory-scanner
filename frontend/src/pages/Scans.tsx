@@ -2,108 +2,197 @@ import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { Asset, Scan } from '../types';
 import { useReload } from '../hooks/useReload';
-import { fmt, duration, statusClass } from '../utils/format';
+import { fmt, duration, formatSchedule, formatStatus, statusClass } from '../utils/format';
 import { Empty } from '../components/common/Empty';
+import { Modal } from '../components/common/Modal';
+import { Pagination } from '../components/common/Pagination';
+import { TaskEditor } from '../components/scans/TaskEditor';
+import { TaskList } from '../components/scans/TaskList';
+import { TargetModal } from '../components/scans/TargetModal';
 
 const STATUSES = ['QUEUED', 'RUNNING', 'SUCCESS', 'PARTIAL_SUCCESS', 'AUTH_FAILED', 'UNREACHABLE', 'TIMEOUT', 'FAILED', 'CANCELLED'];
+const LIMIT = 25;
 
 export function Scans() {
+  const [tab, setTab] = useState<'tasks' | 'runs' | 'schedules'>('tasks');
   const [rows, setRows] = useState<Scan[]>([]);
-  const [assets, setAssets] = useState<Record<number, string>>({});
+  const [schedules, setSchedules] = useState<Asset[]>([]);
   const [status, setStatus] = useState('');
-  const [asset, setAsset] = useState('');
+  const [offset, setOffset] = useState(0);
+  const [total, setTotal] = useState(0);
   const [err, setErr] = useState('');
+  const [notice, setNotice] = useState('');
+  const [selectedTask, setSelectedTask] = useState<number>();
+  const [taskListKey, setTaskListKey] = useState(0);
+  const [cancelPending, setCancelPending] = useState<number[]>([]);
+  const [details, setDetails] = useState<number>();
+  const [modal, setModal] = useState<'run' | 'bulk' | 'schedule'>();
+  const [editSchedule, setEditSchedule] = useState<Asset>();
   const [reload, bump] = useReload();
 
   useEffect(() => {
+    if (tab === 'tasks') return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const query = '/scans?limit=500'
-      + (status ? `&status=${encodeURIComponent(status)}` : '')
-      + (asset ? `&asset_id=${encodeURIComponent(asset)}` : '');
-
-    const loadScans = async () => {
+    const params = new URLSearchParams({ limit: String(LIMIT), offset: String(offset) });
+    if (status && tab === 'runs') params.set('status', status);
+    if (tab === 'schedules') params.set('scheduled', 'true');
+    const load = async () => {
       try {
-        const { items } = await api<{ items: Scan[] }>(query);
-        if (disposed) return;
-        setRows(items);
-        setErr('');
-        if (items.some((scan) => ['QUEUED', 'RUNNING'].includes(scan.status))) {
-          timer = setTimeout(loadScans, 2000);
+        if (tab === 'runs') {
+          const result = await api<{ items: Scan[]; total: number }>(`/scans?${params}`);
+          if (disposed) return;
+          setRows(result.items);
+          setTotal(result.total);
+        } else {
+          const result = await api<{ items: Asset[]; total: number }>(`/assets?${params}`);
+          if (disposed) return;
+          setSchedules(result.items);
+          setTotal(result.total);
+          if (!result.items.length && offset) setOffset(Math.max(0, Math.floor((result.total - 1) / LIMIT) * LIMIT));
         }
       } catch (error) {
         if (!disposed) setErr((error as Error).message);
+      } finally {
+        if (!disposed && tab === 'runs') timer = setTimeout(load, 2000);
       }
     };
 
-    void loadScans();
-    api<{ items: Asset[] }>('/assets?limit=500').then(({ items }) => {
-      if (!disposed) setAssets(Object.fromEntries(items.map((item) => [item.id, item.hostname])));
-    }).catch((error) => { if (!disposed) setErr(error.message); });
+    void load();
+    return () => { disposed = true; clearTimeout(timer); };
+  }, [reload, status, tab, offset]);
 
-    return () => {
-      disposed = true;
-      clearTimeout(timer);
-    };
-  }, [reload, status, asset]);
+  function switchTab(next: 'tasks' | 'runs' | 'schedules') {
+    if (next === tab) return;
+    setTab(next);
+    setOffset(0);
+    setTotal(0);
+  }
 
-  const cancel = async (scanId: number) => {
+  function showTask(id: number) {
+    switchTab('tasks');
+    setSelectedTask(id);
+    setTaskListKey((key) => key + 1);
+    setNotice(`Task #${id} submitted.`);
+    bump();
+  }
+
+  async function cancel(scanId: number) {
+    setCancelPending((previous) => [...previous, scanId]);
     try {
-      await api(`/scans/${scanId}/cancel`, { method: 'POST' });
+      const updated = await api<Scan>(`/scans/${scanId}/cancel`, { method: 'POST' });
+      setRows((current) => current.map((row) => row.id === scanId
+        ? { ...row, status: updated.status, cancel_requested_at: updated.cancel_requested_at }
+        : row));
+      bump();
+    } catch (error) {
+      setErr((error as Error).message);
+    } finally {
+      setCancelPending((previous) => previous.filter((id) => id !== scanId));
+    }
+  }
+
+  async function removeSchedule(asset: Asset) {
+    if (!confirm(`Remove the schedule for ${asset.hostname}?`)) return;
+    try {
+      await api(`/assets/${asset.id}`, { method: 'PUT', body: JSON.stringify({ schedule: null }) });
+      setNotice('Schedule removed.');
       bump();
     } catch (error) {
       setErr((error as Error).message);
     }
-  };
+  }
 
+  const selectedRun = rows.find((row) => row.id === details);
   return (
     <>
       <div className="page-head">
-        <div>
-          <h2>Scans <em>{rows.length}</em></h2>
-          <p>Collection jobs and their execution state.</p>
+        <h2>Scan Tasks</h2>
+        <div className="actions">
+          <button onClick={bump}>Refresh</button>
+          {tab !== 'schedules' ? <>
+            <button onClick={() => setModal('run')}>Run asset scan</button>
+            <button className="primary" onClick={() => setModal('bulk')}>New scan task</button>
+          </> : <button className="primary" onClick={() => { setEditSchedule(undefined); setModal('schedule'); }}>Add schedule</button>}
         </div>
-        <button onClick={bump}>Refresh</button>
       </div>
-
-      {err && <div className="alert error">{err}</div>}
-
-      <section className="panel">
-        <div className="toolbar filters">
-          <select value={status} onChange={(e) => setStatus(e.target.value)}>
+      {err && <div className="alert error" role="alert">{err} <button onClick={() => setErr('')}>Dismiss</button></div>}
+      {notice && <div className="task-notice" role="status">{notice}</div>}
+      <section className="panel list-panel">
+        <div className="list-toolbar">
+          <div className="workspace-switch" aria-label="Task view">
+            <button aria-pressed={tab === 'tasks'} onClick={() => switchTab('tasks')}>Tasks</button>
+            <button aria-pressed={tab === 'runs'} onClick={() => switchTab('runs')}>Individual runs</button>
+            <button aria-pressed={tab === 'schedules'} onClick={() => switchTab('schedules')}>Schedules</button>
+          </div>
+          {tab === 'runs' && <select aria-label="Filter by status" value={status} onChange={(e) => { setStatus(e.target.value); setOffset(0); }}>
             <option value="">All statuses</option>
-            {STATUSES.map((x) => <option key={x}>{x}</option>)}
-          </select>
-          <input placeholder="Asset ID" value={asset} onChange={(e) => setAsset(e.target.value)} />
+            {STATUSES.map((value) => <option key={value} value={value}>{formatStatus(value)}</option>)}
+          </select>}
         </div>
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr><th>Scan</th><th>Asset</th><th>Status</th><th>Started</th><th>Duration</th><th>Software</th><th>Collectors</th><th></th></tr>
-            </thead>
-            <tbody>
-              {rows.map((s) => (
-                <tr key={s.id}>
-                  <td><strong>#{s.id}</strong></td>
-                  <td>{assets[s.asset_id] || `#${s.asset_id}`}</td>
-                  <td><span className={statusClass(s.status)}>{s.status}</span></td>
-                  <td>{fmt(s.started_at)}</td>
-                  <td>{duration(s)}</td>
-                  <td>{s.software_count}</td>
-                  <td>{s.collectors_ok}/{s.collectors_ok + s.collectors_failed}</td>
-                  <td>
-                    {['QUEUED', 'RUNNING'].includes(s.status) && (
-                      <button onClick={() => cancel(s.id)}>Cancel</button>
-                    )}
-                    {s.error && <button title={s.error} onClick={() => alert(s.error)}>Details</button>}
-                  </td>
-                </tr>
-              ))}
-              {!rows.length && <tr><td colSpan={8}><Empty text="No scans found" /></td></tr>}
-            </tbody>
-          </table>
+        {tab === 'tasks' ? <TaskList key={taskListKey} refresh={reload} selectedId={selectedTask} onSelect={setSelectedTask} onChange={bump} /> : <>
+        <div className="table-wrap workspace-table">
+          {tab === 'runs' ? (
+            <table className="compact-table">
+              <thead><tr><th>Run</th><th>Target</th><th>Status</th><th>Started</th><th>Duration</th><th>Software</th><th aria-label="Actions" /></tr></thead>
+              <tbody>
+                {rows.map((run) => (
+                  <tr key={run.id}>
+                    <td><button className="table-link" onClick={() => setDetails(run.id)}>#{run.id}</button></td>
+                    <td>{run.target_hostname || run.target_ip || `Asset #${run.asset_id}`}
+                      {run.target_hostname && run.target_ip !== run.target_hostname && <small className="cell-meta">{run.target_ip}</small>}
+                    </td>
+                    <td><span className={statusClass(run.status)}>{run.cancel_requested_at && run.status === 'RUNNING' ? 'Cancelling' : formatStatus(run.status)}</span></td>
+                    <td>{fmt(run.started_at)}</td><td>{duration(run)}</td><td>{run.software_count}</td>
+                    <td><div className="compact-actions">
+                      {['QUEUED', 'RUNNING'].includes(run.status) && <button className="quiet-action" disabled={Boolean(run.cancel_requested_at) || cancelPending.includes(run.id)} onClick={() => cancel(run.id)}>Cancel</button>}
+                      {run.error && <button className="quiet-action" onClick={() => setDetails(run.id)}>Details</button>}
+                    </div></td>
+                  </tr>
+                ))}
+                {!rows.length && <tr><td colSpan={7}><Empty text="No matching runs" /></td></tr>}
+              </tbody>
+            </table>
+          ) : (
+            <table className="compact-table">
+              <thead><tr><th>Target</th><th>Projects</th><th>Weekly schedule</th><th>Status</th><th aria-label="Actions" /></tr></thead>
+              <tbody>
+                {schedules.map((asset) => (
+                  <tr key={asset.id}>
+                    <td>{asset.hostname}{asset.ip_address !== asset.hostname && <small className="cell-meta">{asset.ip_address}</small>}</td>
+                    <td>{asset.projects.join(', ') || '—'}</td>
+                    <td>{formatSchedule(asset.schedule)}</td>
+                    <td><span className={statusClass(asset.enabled ? 'SUCCESS' : undefined)}>{asset.enabled ? 'Enabled' : 'Paused'}</span></td>
+                    <td><div className="compact-actions">
+                      <button onClick={() => { setEditSchedule(asset); setModal('schedule'); }}>Edit</button>
+                      <button className="danger-text" onClick={() => removeSchedule(asset)}>Remove</button>
+                    </div></td>
+                  </tr>
+                ))}
+                {!schedules.length && <tr><td colSpan={5}><Empty text="No weekly schedules" /></td></tr>}
+              </tbody>
+            </table>
+          )}
         </div>
+        <Pagination offset={offset} limit={LIMIT} total={total} onPage={setOffset} />
+        </>}
       </section>
+      {modal === 'bulk' && <TaskEditor onClose={() => setModal(undefined)} onSaved={(task) => { setModal(undefined); showTask(task.id); }} />}
+      {(modal === 'run' || modal === 'schedule') && <TargetModal mode={modal} asset={modal === 'schedule' ? editSchedule : undefined}
+        onClose={() => setModal(undefined)} onSaved={(id) => {
+          setModal(undefined);
+          if (id !== undefined) showTask(id);
+          else { setNotice('Schedule saved.'); bump(); }
+        }} />}
+      {selectedRun && <Modal title={`Scan #${selectedRun.id}`} onClose={() => setDetails(undefined)}>
+        <div className="task-detail">
+          <span className={statusClass(selectedRun.status)}>{formatStatus(selectedRun.status)}</span>
+          <dl><dt>Started</dt><dd>{fmt(selectedRun.started_at)}</dd>
+            <dt>Finished</dt><dd>{fmt(selectedRun.finished_at)}</dd>
+            <dt>Collectors succeeded</dt><dd>{selectedRun.collectors_ok}/{selectedRun.collectors_ok + selectedRun.collectors_failed}</dd></dl>
+          {selectedRun.error && <p className="task-error">{selectedRun.error}</p>}
+        </div>
+      </Modal>}
     </>
   );
 }

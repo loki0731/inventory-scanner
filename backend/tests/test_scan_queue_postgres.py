@@ -329,7 +329,7 @@ async def test_migration_handles_legacy_duplicates(postgres):
     assert (await read_scan(sessions, jobs[1].id)).status == "QUEUED"
 
 
-async def test_bulk_scan_reuses_targets_and_searches_project_labels(postgres):
+async def test_bulk_scan_reuses_targets_and_searches_project_labels(postgres, monkeypatch):
     from app.db.models import Credential
     from app.schemas import BulkScanCreate
 
@@ -355,11 +355,42 @@ async def test_bulk_scan_reuses_targets_and_searches_project_labels(postgres):
         assert not repeated["queued"]
         assert len(repeated["skipped"]) == 2
 
+        listing = await scans.scans(limit=25, offset=0, db=db)
+        assert [item.target_ip for item in listing.items] == ["192.0.2.2", "192.0.2.1"]
+        assert all(item.status == "QUEUED" for item in listing.items)
+        assert not (await assets.list_assets(limit=100, offset=0, db=db)).items
+        assert (await assets.list_projects(db))["items"] == []
+
+    success_id, failure_id = (row["asset_id"] for row in result["queued"])
+
+    async def collect(scan_id, asset_id, started):
+        if asset_id == success_id:
+            return queue.ScanResult("PARTIAL_SUCCESS", payload={
+                "asset": {"hostname": "WIN01"}, "software": [],
+            })
+        assert asset_id == failure_id
+        return queue.ScanResult("TIMEOUT", "WinRM connection timed out")
+
+    monkeypatch.setattr(queue, "collect_scan", collect)
+    assert await queue.process_next_scan(asyncio.Event())
+    assert await queue.process_next_scan(asyncio.Event())
+    async with sessions() as db:
         for value in ("проект", "192.0.2", "edge%server"):
             listing = await assets.list_assets(limit=1, offset=0, q=value, db=db)
-            assert listing.total == 2
-            assert len(listing.items) == 1
+            assert listing.total == 1
+            assert listing.items[0].hostname == "WIN01"
         assert (await assets.list_assets(limit=100, offset=0, q="edge_server", db=db)).total == 0
+        projects = await assets.list_projects(db)
+        assert projects == {"items": [{"name": "Проект А", "count": 1}], "unassigned": 0}
+        first = await assets.list_assets(limit=1, offset=0, project="Проект А", db=db)
+        assert first.total == 1 and first.items[0].ip_address == "192.0.2.1"
+        assert not (await assets.list_assets(limit=100, offset=0, project="", db=db)).items
+
+        listing = await scans.scans(limit=25, offset=0, db=db)
+        assert [(item.target_ip, item.status) for item in listing.items] == [
+            ("192.0.2.2", "TIMEOUT"), ("192.0.2.1", "PARTIAL_SUCCESS"),
+        ]
+        assert listing.items[0].error == "WinRM connection timed out"
 
 
 async def test_scheduled_scan_enqueues_once_and_saves_identity(postgres, monkeypatch):
@@ -397,3 +428,82 @@ async def test_scheduled_scan_enqueues_once_and_saves_identity(postgres, monkeyp
         output = await assets.get_asset(asset_id, db)
         assert output.hostname == "WIN01"
         assert output.fqdn == "win01.example.test"
+        scheduled = await assets.list_assets(limit=25, offset=0, scheduled=True, db=db)
+        assert [item.id for item in scheduled.items] == [asset_id]
+
+
+async def test_named_scan_task_edit_rerun_and_report(postgres, monkeypatch):
+    from app.db.database import get_session
+    from app.db.models import Credential
+
+    sessions, _, _ = postgres
+    async with sessions.begin() as db:
+        credential = Credential(name="task credential", type="winrm_password",
+                                username="private-user", encrypted_secret="private-value")
+        db.add(credential)
+        db.add(Asset(hostname="linux-existing", ip_address="192.0.2.3", platform="linux"))
+        await db.flush()
+        credential_id = credential.id
+
+    async def override_session():
+        async with sessions() as db:
+            yield db
+
+    async def collect(scan_id, asset_id, started):
+        async with sessions() as db:
+            asset = await db.get(Asset, asset_id)
+        if asset.ip_address == "192.0.2.2":
+            return queue.ScanResult("TIMEOUT", "WinRM connection timed out")
+        return queue.ScanResult("SUCCESS", collectors_ok=1, payload={
+            "asset": {"hostname": "WIN01"},
+            "software": [],
+            "services": [{"name": "example"}],
+            "coverage": {"services": {"collector": "windows.services", "status": "SUCCESS"}},
+        })
+
+    monkeypatch.setattr(queue, "collect_scan", collect)
+    monkeypatch.setitem(app.dependency_overrides, get_session, override_session)
+    config = {
+        "name": "Office inventory", "targets": "192.0.2.0/29 192.0.2.2",
+        "platform": "windows", "credential_id": credential_id, "projects": ["Office"],
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test",
+                           headers={"Authorization": f"Bearer {settings.api_token.get_secret_value()}"}) as client:
+        base = "/api/v1/scan-tasks"
+        created = await client.post(base, json=config)
+        assert created.status_code == 201, created.text
+        task = created.json()
+        first = task["latest_run"]
+        task_path = f"{base}/{task['id']}"
+        assert first["counts"] == {"QUEUED": 5, "SKIPPED": 1}
+        assert (await client.post(f"{task_path}/runs")).status_code == 409
+
+        edited = {**config, "name": "Office retry", "targets": "192.0.2.2"}
+        assert (await client.put(task_path, json=edited)).status_code == 200
+        await asyncio.gather(*(queue.process_next_scan(asyncio.Event()) for _ in range(5)))
+        second = await client.post(f"{task_path}/runs")
+        assert second.status_code == 202, second.text
+        assert second.json()["targets"] == "192.0.2.2"
+        assert await queue.process_next_scan(asyncio.Event())
+
+        first_path = f"{task_path}/runs/{first['id']}"
+        details = (await client.get(first_path)).json()
+        assert details["name"] == "Office inventory"
+        assert details["targets"] == config["targets"]
+        assert details["counts"] == {"SUCCESS": 4, "TIMEOUT": 1, "SKIPPED": 1}
+        assert [x["ip_address"] for x in details["targets_results"]] == [f"192.0.2.{i}" for i in range(1, 7)]
+        report = await client.get(f"{first_path}/log.txt")
+        assert report.status_code == 200
+        assert 'attachment;' in report.headers["content-disposition"]
+        assert "services: 1" in report.text
+        assert "WinRM connection timed out" in report.text
+        assert "different platform" in report.text
+        assert "private-user" not in report.text and "private-value" not in report.text
+        assert (await client.get(task_path + "/runs")).json()["total"] == 2
+
+        combined = await client.get(task_path + "/log.txt")
+        assert combined.status_code == 200
+        assert "Office inventory" in combined.text and "Office retry" in combined.text
+
+        listing = (await client.get(base)).json()
+        assert listing["items"][0]["latest_run"]["id"] == second.json()["id"]

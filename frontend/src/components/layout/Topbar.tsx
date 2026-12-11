@@ -5,7 +5,7 @@ const TITLES: Record<Page, string> = {
   dashboard: 'Dashboard',
   assets: 'Assets',
   credentials: 'Credentials',
-  scans: 'Scans',
+  scans: 'Scan Tasks',
   inventory: 'Inventory',
   audit: 'Audit Log',
 };

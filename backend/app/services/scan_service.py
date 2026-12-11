@@ -12,6 +12,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from cryptography.exceptions import InvalidTag
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,7 +21,7 @@ from app.core.config import settings
 from app.core.security import decrypt_secret
 from app.db.database import SessionLocal
 from app.db.models import (
-    Asset, Credential, InventoryEvent, InventorySnapshot, Scan, Software,
+    Asset, Credential, InventoryEvent, InventorySnapshot, Scan, ScanTaskRun, ScanTaskTarget, Software,
 )
 from app.domain.inventory import CollectionStatus, RawInventory
 from app.connections.ssh import SSHConnection
@@ -101,27 +102,47 @@ async def collect_scan(scan_id: int, asset_id: int, started: datetime) -> ScanRe
     connection: Connection | None = None
     raw_inventory = RawInventory()
     ok = failed = 0
+    stage = "Load scan configuration"
 
     try:
         async with SessionLocal() as db:
             asset = await db.get(Asset, asset_id)
             if asset is None:
                 raise ScanFailure("FAILED", "Asset not found")
-            if asset.credential_id is None:
+            task = (await db.execute(
+                select(ScanTaskTarget.ip_address, ScanTaskRun.configuration)
+                .join(ScanTaskRun).where(ScanTaskTarget.scan_id == scan_id)
+            )).one_or_none()
+            credential_id = asset.credential_id
+            if task is not None:
+                address, configuration = task
+                if address != asset.ip_address or configuration["platform"] != asset.platform:
+                    raise ScanFailure("FAILED", "Asset address or platform changed after the task was queued")
+                credential_id = configuration["credential_id"]
+            if credential_id is None:
                 raise ScanFailure("AUTH_FAILED", "No credential assigned")
-            credential = await db.get(Credential, asset.credential_id)
+            credential = await db.get(Credential, credential_id)
             if credential is None:
                 raise ScanFailure("AUTH_FAILED", "Credential not found")
-            secret = decrypt_secret(credential.encrypted_secret)
+            try:
+                secret = decrypt_secret(credential.encrypted_secret)
+            except InvalidTag as exc:
+                raise ScanFailure(
+                    "FAILED", "Saved credential could not be decrypted. Check the scanner encryption key or re-enter the credential."
+                ) from exc
             credential.last_used_at = started
             await db.commit()
 
         if asset.platform == "linux":
+            stage = f"SSH connection to {asset.ip_address}:{credential.port or 22}"
             connection = await _connect_ssh(asset, credential, secret)
+            stage = "Linux inventory collection"
             ok, failed = await _collect_linux(connection, raw_inventory)
         elif asset.platform == "windows":
             connection = _create_winrm(asset, credential, secret)
+            stage = f"WinRM connection to {asset.ip_address}:{connection.port} ({'HTTPS' if connection.https else 'HTTP'})"
             await connection.connect()
+            stage = "Windows inventory collection"
             ok, failed = await _collect_windows(connection, raw_inventory)
         else:
             raise ScanFailure("FAILED", f"Unsupported platform: {asset.platform}")
@@ -136,14 +157,18 @@ async def collect_scan(scan_id: int, asset_id: int, started: datetime) -> ScanRe
         )
         error = None
         if failed:
-            collectors = ", ".join(e.get("collector", "?") for e in raw_inventory.collector_errors)
+            collectors = ", ".join(
+                f"{entry.get('collector', '?')} ({entry.get('error', 'UNKNOWN')})"
+                for entry in raw_inventory.collector_errors
+            )
             error = f"{failed} collector(s) failed: {collectors}"
         return ScanResult(status, error, ok, failed, payload)
     except ScanFailure as exc:
         return ScanResult(exc.status, exc.message[:4000], ok, failed)
     except Exception as exc:
         logger.error("Scan %s error: %s", scan_id, exc, exc_info=True)
-        return ScanResult(classify_error(exc), f"{type(exc).__name__}: {str(exc)[:3900]}", ok, failed)
+        message = str(exc).strip() or type(exc).__name__
+        return ScanResult(classify_error(exc), f"{stage}: {message}"[:4000], ok, failed)
     finally:
         if connection:
             try:
@@ -159,6 +184,7 @@ async def save_inventory(db: AsyncSession, scan: Scan, asset: Asset, payload: di
         .order_by(InventorySnapshot.id.desc())
         .limit(1)
     )
+    asset.pending_discovery = False
     identity = payload.setdefault("asset", {})
     identity["asset_id"] = asset.id
     hostname = identity.get("hostname")
@@ -234,7 +260,8 @@ async def _collect_linux(connection: SSHConnection, raw: RawInventory) -> tuple[
             failed += 1
             raw.collector_errors.append({"collector": "linux.system", "error": status})
     except Exception as exc:
-        raise ScanFailure("FAILED", f"System collector failed: {str(exc)[:500]}")
+        message = str(exc).strip() or type(exc).__name__
+        raise ScanFailure(classify_error(exc), f"Linux system collector: {message[:500]}") from exc
 
     collectors = _pick_linux_collectors(raw)
     if not collectors:
@@ -283,7 +310,8 @@ async def _collect_windows(connection: WinRMConnection, raw: RawInventory) -> tu
                 "error": classify_error(exc),
             })
             if critical:
-                raise ScanFailure("FAILED", f"{description} collector failed: {str(exc)[:300]}")
+                message = str(exc).strip() or type(exc).__name__
+                raise ScanFailure(classify_error(exc), f"Windows {description} collector: {message[:500]}") from exc
 
     return ok, failed
 
@@ -314,12 +342,12 @@ async def _connect_ssh(asset: Asset, credential: Credential, secret: str) -> SSH
     except asyncio.TimeoutError:
         await conn.close()
         raise ScanFailure("TIMEOUT", "SSH connection timed out")
-    except Exception as e:
+    except Exception:
         try:
             await conn.close()
         except Exception:
             pass
-        raise ScanFailure("UNREACHABLE", f"SSH failed: {str(e)[:200]}")
+        raise
 
 
 def _create_winrm(asset: Asset, credential: Credential, secret: str) -> WinRMConnection:
@@ -342,6 +370,7 @@ def _create_winrm(asset: Asset, credential: Credential, secret: str) -> WinRMCon
         asset.ip_address, port, username, secret,
         https=use_https, verify_tls=verify_tls,
         timeout=settings.winrm_connect_timeout,
+        command_timeout=settings.command_timeout,
     )
 
 

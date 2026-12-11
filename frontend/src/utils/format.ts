@@ -22,3 +22,14 @@ export function formatSchedule(schedule: WeeklySchedule | null) {
 export function parseLabels(value: string) {
   return [...new Set(value.split(',').map((label) => label.trim()).filter(Boolean))];
 }
+
+const statusLabels: Record<string, string> = {
+  QUEUED: 'Queued', RUNNING: 'Running', SUCCESS: 'Completed',
+  PARTIAL_SUCCESS: 'Partially completed', AUTH_FAILED: 'Authentication failed',
+  UNREACHABLE: 'Unreachable', TIMEOUT: 'Timed out', FAILED: 'Failed',
+  CANCELLED: 'Cancelled', SKIPPED: 'Skipped',
+};
+
+export function formatStatus(status?: string | null) {
+  return status ? statusLabels[status] || status : 'Never scanned';
+}

@@ -32,6 +32,7 @@ class Asset(Base):
     platform: Mapped[str] = mapped_column(String(32), index=True)
     credential_id: Mapped[int | None] = mapped_column(ForeignKey("credentials.id", ondelete="SET NULL"), index=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    pending_discovery: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     scan_interval: Mapped[int] = mapped_column(Integer, default=86400)
     schedule: Mapped[dict | None] = mapped_column(JSON)
     last_scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -68,6 +69,34 @@ class Scan(Base):
               postgresql_where=ACTIVE_SCAN_PREDICATE),
         Index("ix_scans_queue", "id", postgresql_where=QUEUED_SCAN_PREDICATE),
     )
+
+class ScanTask(Base):
+    __tablename__ = "scan_tasks"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(160))
+    configuration: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ScanTaskRun(Base):
+    __tablename__ = "scan_task_runs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("scan_tasks.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    configuration: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ScanTaskTarget(Base):
+    __tablename__ = "scan_task_targets"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("scan_task_runs.id", ondelete="CASCADE"), index=True)
+    scan_id: Mapped[int | None] = mapped_column(ForeignKey("scans.id", ondelete="SET NULL"), unique=True)
+    ip_address: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(32))
+    error: Mapped[str | None] = mapped_column(Text)
+    result: Mapped[dict | None] = mapped_column(JSON)
+
 
 class Software(Base):
     __tablename__ = "software"

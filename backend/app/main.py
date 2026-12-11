@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from app.api.assets import router as assets_router
 from app.api.credentials import router as credentials_router
 from app.api.scans import router as scans_router
+from app.api.scan_tasks import router as scan_tasks_router
 from app.api.inventory import router as inventory_router
 from app.api.inventory_export import router as inventory_export_router
 from app.api.dashboard import router as dashboard_router
@@ -56,6 +57,7 @@ routers = [
     assets_router,
     credentials_router,
     scans_router,
+    scan_tasks_router,
     inventory_router,
     inventory_export_router,
     dashboard_router,

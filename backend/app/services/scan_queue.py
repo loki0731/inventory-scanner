@@ -13,6 +13,7 @@ from app.db.database import SessionLocal, scan_lock_engine
 from app.db.models import ACTIVE_SCAN_PREDICATE, QUEUED_SCAN_PREDICATE, Asset, Scan
 from app.services.audit import audit
 from app.services.scan_service import ScanResult, collect_scan, save_inventory, save_unavailable_inventory
+from app.services.task_results import save_task_target
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +79,7 @@ async def cancel_scan(scan_id: int) -> tuple[Scan | None, bool]:
                 scan.error = "Cancelled by user"
                 asset = await db.get(Asset, scan.asset_id)
                 asset.last_scan_status = scan.status
+            await save_task_target(db, scan)
             await audit(db, "scan.cancelled", "scan", scan.id)
         return scan, True
 
@@ -99,6 +101,7 @@ async def claim_scan(lock_connection: AsyncConnection) -> Scan | None:
         asset = await db.get(Asset, scan.asset_id)
         asset.last_scan_attempt_at = scan.started_at
         asset.last_scan_status = scan.status
+        await save_task_target(db, scan)
         return scan
 
 
@@ -128,6 +131,7 @@ async def recover_scans() -> None:
                 asset.last_scan_status = scan.status
             else:
                 _requeue(scan, asset)
+            await save_task_target(db, scan)
             await audit(db, "scan.recovered", "scan", scan.id,
                         details={"status": scan.status})
 
@@ -152,6 +156,7 @@ async def _finish_scan(
             result = ScanResult("CANCELLED", "Cancelled by user")
         if result is None:
             _requeue(scan, asset)
+            await save_task_target(db, scan)
             return
 
         scan.status = result.status
@@ -164,8 +169,10 @@ async def _finish_scan(
             scan.software_count = len(result.payload["software"])
             if result.status in _COMPLETED_STATUSES:
                 await save_inventory(db, scan, asset, result.payload)
-        elif publish_unavailable and result.status in {"AUTH_FAILED", "UNREACHABLE", "TIMEOUT", "FAILED"}:
+        elif publish_unavailable and not asset.pending_discovery and result.status in {"AUTH_FAILED", "UNREACHABLE", "TIMEOUT", "FAILED"}:
             await save_unavailable_inventory(db, scan, asset)
+
+        await save_task_target(db, scan, result.payload)
 
         # The accepted cancellation was already recorded by the API.
         if result.status != "CANCELLED":

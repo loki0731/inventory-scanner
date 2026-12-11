@@ -1,68 +1,50 @@
-import { useState } from 'react';
-import { SortDirection, SortHeading } from '../common/SortHeading';
 import { Asset } from '../../types';
-import { fmt, formatSchedule, statusClass } from '../../utils/format';
-import { Badge } from '../common/Badge';
+import { fmt, formatStatus, statusClass } from '../../utils/format';
 import { Empty } from '../common/Empty';
 
 type Props = {
   rows: Asset[];
-  onScan: (id: number) => Promise<void>;
-  onEdit: (a: Asset) => void;
-  onToggle: (a: Asset) => Promise<void>;
-  onDelete: (a: Asset) => Promise<void>;
-  onInventory: (a: Asset) => void;
+  onEdit: (asset: Asset) => void;
+  onDelete: (asset: Asset) => Promise<void>;
+  onInventory: (asset: Asset) => void;
 };
 
-export function AssetTable({ rows, onScan, onEdit, onToggle, onDelete, onInventory }: Props) {
-  const [sort, setSort] = useState<{ field: 'hostname' | 'last_scan_at'; direction: SortDirection }>();
-  const sorted = sort ? [...rows].sort((a, b) =>
-    (a[sort.field] || '').localeCompare(b[sort.field] || '') * (sort.direction === 'ascending' ? 1 : -1),
-  ) : rows;
-  function sortBy(field: 'hostname' | 'last_scan_at') {
-    setSort({ field, direction: sort?.field === field && sort.direction === 'ascending' ? 'descending' : 'ascending' });
-  }
+export function AssetTable({ rows, onEdit, onDelete, onInventory }: Props) {
   return (
-    <div className="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <SortHeading label="Asset" direction={sort?.field === 'hostname' ? sort.direction : undefined} onClick={() => sortBy('hostname')} /><th>Projects / tags</th><th>Platform</th><th>Credential</th><th>Status</th>
-            <SortHeading label="Last scan" direction={sort?.field === 'last_scan_at' ? sort.direction : undefined} onClick={() => sortBy('last_scan_at')} /><th>Schedule</th><th></th>
-          </tr>
-        </thead>
+    <div className="table-wrap workspace-table">
+      <table className="compact-table">
+        <thead><tr><th>Asset</th><th>Projects / tags</th><th>Platform</th><th>Last scan</th><th aria-label="Actions" /></tr></thead>
         <tbody>
-          {sorted.map((a) => (
-            <tr key={a.id}>
-              <td>
-                <div className="primary-cell">
-                  <strong>{a.hostname}</strong>
-                  <span>{a.ip_address}{a.fqdn ? ` · ${a.fqdn}` : ''}</span>
-                </div>
-              </td>
-              <td>
-                <div className="primary-cell">
-                  <strong>{a.projects.join(', ') || '—'}</strong>
-                  {a.tags.length > 0 && <span>{a.tags.join(', ')}</span>}
-                </div>
-              </td>
-              <td><Badge text={a.platform.toUpperCase()} /></td>
-              <td>{a.credential_id ? `#${a.credential_id}` : <span className="muted">Unassigned</span>}</td>
-              <td><span className={statusClass(a.last_scan_status ?? undefined)}>{a.last_scan_status || 'NEVER SCANNED'}</span></td>
-              <td>{fmt(a.last_scan_at)}</td>
-              <td>{a.enabled ? formatSchedule(a.schedule) : "Disabled"}</td>
-              <td>
-                <div className="row-actions">
-                  <button title="Scan" onClick={() => onScan(a.id)}>Scan</button>
-                  <button title="Inventory" onClick={() => onInventory(a)}>View</button>
-                  <button title="Edit" onClick={() => onEdit(a)}>Edit</button>
-                  <button onClick={() => onToggle(a)}>{a.enabled ? 'Disable' : 'Enable'}</button>
-                  <button className="danger-text" onClick={() => onDelete(a)}>Delete</button>
-                </div>
-              </td>
-            </tr>
-          ))}
-          {!rows.length && <tr><td colSpan={8}><Empty text="No matching assets" /></td></tr>}
+          {rows.map((asset) => {
+            const metadata = [...new Set([asset.ip_address, asset.fqdn].filter((value) => value && value !== asset.hostname))];
+            return (
+              <tr key={asset.id}>
+                <td>
+                  <button className="table-link" onClick={() => onInventory(asset)}>{asset.hostname}</button>
+                  {metadata.length > 0 && <small className="cell-meta">{metadata.join(' · ')}</small>}
+                </td>
+                <td>
+                  <div className="asset-labels">
+                    {asset.projects.map((project) => <span className="project-chip" key={project}>{project}</span>)}
+                    {asset.tags.map((tag) => <span className="tag-chip" key={tag}>{tag}</span>)}
+                    {!asset.projects.length && !asset.tags.length && <span className="muted">—</span>}
+                  </div>
+                </td>
+                <td>{asset.platform === 'windows' ? 'Windows' : 'Linux'}</td>
+                <td>
+                  <span className={statusClass(asset.last_scan_status ?? undefined)}>{formatStatus(asset.last_scan_status)}</span>
+                  {asset.last_scan_at && <small className="cell-meta">{fmt(asset.last_scan_at)}</small>}
+                </td>
+                <td>
+                  <div className="compact-actions">
+                    <button onClick={() => onEdit(asset)}>Edit</button>
+                    <button className="danger-text" onClick={() => onDelete(asset)}>Delete</button>
+                  </div>
+                </td>
+              </tr>
+            );
+          })}
+          {!rows.length && <tr><td colSpan={5}><Empty text="No matching assets" /></td></tr>}
         </tbody>
       </table>
     </div>

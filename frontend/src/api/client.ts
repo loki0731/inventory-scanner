@@ -65,3 +65,8 @@ export async function downloadInventory(selection: ExportSelection) {
   });
   await saveDownload(response, 'inventory.json');
 }
+
+export async function downloadTaskLog(taskId: number, runId?: number) {
+  const path = runId === undefined ? `/scan-tasks/${taskId}/log.txt` : `/scan-tasks/${taskId}/runs/${runId}/log.txt`;
+  await saveDownload(await request(path), `scan-task-${taskId}.txt`);
+}

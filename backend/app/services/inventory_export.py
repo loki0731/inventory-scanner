@@ -386,10 +386,10 @@ async def selection_rows(db, selection: ExportSelection):
         yield asset, snapshot
         return
 
-    query = select(Asset)
+    query = select(Asset).where(Asset.pending_discovery.is_(False))
     if selection.asset_ids is not None:
         ids = set(selection.asset_ids)
-        existing = set((await db.scalars(select(Asset.id).where(Asset.id.in_(ids)))).all())
+        existing = set((await db.scalars(select(Asset.id).where(Asset.id.in_(ids), Asset.pending_discovery.is_(False)))).all())
         if ids != existing:
             raise ExportError(404, "One or more selected assets were not found.")
         query = query.where(Asset.id.in_(ids))

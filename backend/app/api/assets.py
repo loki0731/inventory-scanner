@@ -1,4 +1,5 @@
 from ipaddress import ip_address, ip_network
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, or_, select, text
@@ -6,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import require_api_token
 from app.db.database import get_session
-from app.db.models import Asset, Credential, utcnow
+from app.db.models import Asset, Credential, Scan, utcnow
 from app.schemas import (
     AssetCreate,
     AssetOut,
@@ -28,10 +29,19 @@ router = APIRouter(
 async def list_assets(
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
-    q: str = Query("", max_length=255),
+    q: Annotated[str, Query(max_length=255)] = "",
     db: AsyncSession = Depends(get_session),
+    project: Annotated[str | None, Query(max_length=100)] = None,
+    scheduled: bool = False,
 ):
-    query = select(Asset)
+    query = select(Asset).where(Asset.pending_discovery.is_(False))
+    if project == "":
+        query = query.where(func.json_array_length(Asset.projects) == 0)
+    elif project is not None:
+        label = func.json_array_elements_text(Asset.projects).column_valued(joins_implicitly=True)
+        query = query.where(select(1).where(label == project).exists())
+    if scheduled:
+        query = query.where(func.json_typeof(Asset.schedule) == "object")
     if search := q.strip():
         escaped = search.replace("/", "//").replace("%", "/%").replace("_", "/_")
         pattern = f"%{escaped}%"
@@ -58,6 +68,19 @@ async def list_assets(
         limit=limit,
         offset=offset,
     )
+
+
+@router.get("/projects")
+async def list_projects(db: AsyncSession = Depends(get_session)):
+    labels = func.json_array_elements_text(Asset.projects).column_valued(joins_implicitly=True)
+    rows = (await db.execute(
+        select(labels.label("name"), func.count(func.distinct(Asset.id)).label("count"))
+        .select_from(Asset).where(Asset.pending_discovery.is_(False)).group_by(labels).order_by(labels)
+    )).mappings().all()
+    unassigned = await db.scalar(select(func.count()).select_from(Asset).where(
+        Asset.pending_discovery.is_(False), func.json_array_length(Asset.projects) == 0
+    ))
+    return {"items": [dict(row) for row in rows], "unassigned": unassigned}
 
 
 @router.post("", response_model=AssetOut, status_code=201)
@@ -126,10 +149,21 @@ async def bulk_scan(data: BulkScanCreate, db: AsyncSession = Depends(get_session
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
+    result = await queue_bulk_targets(db, data, targets)
+    await db.commit()
+    return result
+
+
+async def validate_bulk_credential(db: AsyncSession, data: BulkScanCreate) -> None:
     credential = await db.get(Credential, data.credential_id, with_for_update={"read": True})
     if not credential or (credential.type == "winrm_password") != (data.platform == "windows"):
         raise HTTPException(400, "Credential must match the selected platform")
 
+
+async def queue_bulk_targets(
+    db: AsyncSession, data: BulkScanCreate, targets: list[str], *, task_credential: bool = False,
+) -> dict:
+    await validate_bulk_credential(db, data)
     await db.execute(text("SELECT pg_advisory_xact_lock(83721601)"))
     existing = (await db.scalars(
         select(Asset).where(Asset.ip_address.in_(targets)).order_by(Asset.id).with_for_update()
@@ -144,11 +178,11 @@ async def bulk_scan(data: BulkScanCreate, db: AsyncSession = Depends(get_session
         asset = by_address.get(address)
         if asset is None:
             asset = Asset(hostname=address, ip_address=address, platform=data.platform,
-                          credential_id=data.credential_id, inventory_updated_at=utcnow(),
+                          credential_id=data.credential_id, pending_discovery=True,
                           projects=list(dict.fromkeys(data.projects)), tags=list(dict.fromkeys(data.tags)))
             db.add(asset)
             await db.flush()
-        elif asset.platform != data.platform or asset.credential_id != data.credential_id:
+        elif asset.platform != data.platform or (not task_credential and asset.credential_id != data.credential_id):
             skipped.append({"ip_address": address, "reason": "Asset has a different platform or credential"})
             continue
         else:
@@ -161,6 +195,12 @@ async def bulk_scan(data: BulkScanCreate, db: AsyncSession = Depends(get_session
                 asset.projects = projects
                 asset.tags = tags
                 asset.inventory_updated_at = utcnow()
+        active = await db.scalar(select(Scan.id).where(
+            Scan.asset_id == asset.id, Scan.status.in_(("QUEUED", "RUNNING")),
+        ))
+        if active is not None:
+            skipped.append({"ip_address": address, "reason": "Asset already has an active scan"})
+            continue
         try:
             scan_id = await enqueue_scan(db, asset.id)
         except ActiveScanError:
@@ -168,7 +208,6 @@ async def bulk_scan(data: BulkScanCreate, db: AsyncSession = Depends(get_session
         else:
             queued.append({"asset_id": asset.id, "scan_id": scan_id, "ip_address": address})
 
-    await db.commit()
     return {"queued": queued, "skipped": skipped}
 
 

@@ -4,7 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import require_api_token
 from app.db.database import get_session
-from app.db.models import Scan
+from app.db.models import Asset, Scan
 from app.schemas import Page, ScanOut
 from app.services.scan_queue import cancel_scan
 
@@ -23,7 +23,7 @@ async def scans(
     asset_id: int | None = None,
     db: AsyncSession = Depends(get_session),
 ):
-    query = select(Scan)
+    query = select(Scan, Asset.hostname, Asset.ip_address).join(Asset)
     count_query = select(func.count()).select_from(Scan)
 
     if status:
@@ -43,12 +43,14 @@ async def scans(
         .offset(offset)
     )
 
-    rows = result.scalars().all()
+    rows = result.all()
 
     return Page[ScanOut](
         items=[
-            ScanOut.model_validate(scan)
-            for scan in rows
+            ScanOut.model_validate(scan).model_copy(update={
+                "target_hostname": hostname, "target_ip": address,
+            })
+            for scan, hostname, address in rows
         ],
         total=total or 0,
         limit=limit,

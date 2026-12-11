@@ -4,7 +4,7 @@ const ITEMS: [string, string, string][] = [
   ['/dashboard', 'Dashboard', '⌂'],
   ['/assets', 'Assets', '▣'],
   ['/credentials', 'Credentials', '◆'],
-  ['/scans', 'Scans', '◷'],
+  ['/scans', 'Scan Tasks', '◷'],
   ['/inventory', 'Inventory', '☷'],
   ['/export', 'Inventory Export', '↓'],
   ['/audit', 'Audit Log', '≡'],

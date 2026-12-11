@@ -58,3 +58,12 @@ def test_consolidates_windows_observations_and_prefers_installer():
 def test_preserves_separate_installed_architectures():
     rows = [software("Example", "1", "msi", "x86"), software("Example", "2", "msi", "x64")]
     assert len(consolidate_software(rows)) == 2
+
+
+def test_scan_failure_categories():
+    from app.services.errors import classify_error
+
+    assert classify_error(TimeoutError()) == "TIMEOUT"
+    assert classify_error(OSError("No route to host")) == "UNREACHABLE"
+    assert classify_error(RuntimeError("WSMan: Access is denied")) == "AUTH_FAILED"
+    assert classify_error(ValueError("System collector returned invalid data")) == "FAILED"

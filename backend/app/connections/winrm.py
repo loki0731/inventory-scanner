@@ -44,6 +44,7 @@ class WinRMConnection(Connection):
         auth: str = "ntlm",
         operation_timeout: int = 20,
         read_timeout: int = 30,
+        command_timeout: int | None = None,
     ):
         self.host = host
         self.port = port
@@ -54,6 +55,7 @@ class WinRMConnection(Connection):
         self.verify_tls = verify_tls
 
         self.timeout = timeout
+        self.command_timeout = timeout if command_timeout is None else command_timeout
         self.operation_timeout = operation_timeout
         self.read_timeout = read_timeout
 
@@ -65,13 +67,13 @@ class WinRMConnection(Connection):
         self._connected = False
         self._pending: asyncio.Task | None = None
 
-    async def _call_sync(self, call: Callable[[], _T]) -> _T:
+    async def _call_sync(self, call: Callable[[], _T], timeout: int) -> _T:
         if self._pending is not None and not self._pending.done():
             raise RuntimeError("A WinRM operation is still running")
         task = asyncio.create_task(asyncio.to_thread(call))
         self._pending = task
         try:
-            return await asyncio.wait_for(asyncio.shield(task), self.timeout)
+            return await asyncio.wait_for(asyncio.shield(task), timeout)
         except (TimeoutError, asyncio.CancelledError):
             self._connected = False
             raise
@@ -92,7 +94,7 @@ class WinRMConnection(Connection):
         if self._connected:
             return self
 
-        await self._call_sync(self._connect_sync)
+        await self._call_sync(self._connect_sync, self.timeout)
 
         self._connected = True
 
@@ -184,7 +186,7 @@ class WinRMConnection(Connection):
             )
 
         try:
-            return await self._call_sync(lambda: self._run_sync(command))
+            return await self._call_sync(lambda: self._run_sync(command), self.command_timeout)
 
         except asyncio.TimeoutError:
             logger.error(

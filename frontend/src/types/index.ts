@@ -36,6 +36,9 @@ export type Credential = {
 export type Scan = {
   id: number;
   asset_id: number;
+  target_hostname?: string | null;
+  target_ip?: string | null;
+  cancel_requested_at?: string | null;
   started_at?: string | null;
   finished_at?: string | null;
   status: string;
@@ -90,3 +93,39 @@ export type AuditEvent = {
 };
 
 export type Paginated<T> = { items: T[]; total?: number };
+export type ScanTaskSettings = {
+  name: string;
+  targets: string;
+  platform: 'linux' | 'windows';
+  credential_id: number;
+  projects: string[];
+  tags: string[];
+};
+
+export type ScanTaskRun = ScanTaskSettings & {
+  id: number;
+  task_id: number;
+  created_at: string;
+  counts: Record<string, number>;
+};
+
+export type ScanTargetResult = {
+  ip_address: string;
+  scan_id: number | null;
+  status: string;
+  error: string | null;
+  result: {
+    hostname?: string | null;
+    started_at?: string | null;
+    finished_at?: string | null;
+    software_count?: number;
+    collectors_ok?: number;
+    collectors_failed?: number;
+  };
+};
+
+export type ScanTask = ScanTaskSettings & {
+  id: number;
+  created_at: string;
+  latest_run?: ScanTaskRun | null;
+};

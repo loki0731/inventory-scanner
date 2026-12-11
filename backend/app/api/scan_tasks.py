@@ -1,0 +1,251 @@
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import PlainTextResponse, StreamingResponse
+from pydantic import StringConstraints
+from sqlalchemy import case, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.assets import parse_targets, queue_bulk_targets, validate_bulk_credential
+from app.core.auth import require_api_token
+from app.db.database import get_session
+from app.db.models import ScanTask, ScanTaskRun, ScanTaskTarget
+from app.schemas import BulkScanCreate
+
+router = APIRouter(prefix="/api/v1/scan-tasks", dependencies=[Depends(require_api_token)])
+
+ACTIVE = ("QUEUED", "RUNNING")
+effective_status = case(
+    (ScanTaskTarget.scan_id.is_(None) & ScanTaskTarget.status.in_(ACTIVE), "FAILED"),
+    else_=ScanTaskTarget.status,
+)
+
+
+class TaskConfiguration(BulkScanCreate):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
+
+
+def task_document(task: ScanTask) -> dict:
+    return {"id": task.id, "name": task.name, **task.configuration, "created_at": task.created_at}
+
+
+def run_document(run: ScanTaskRun, counts: dict[str, int]) -> dict:
+    return {"id": run.id, "task_id": run.task_id, "name": run.name, **run.configuration,
+            "created_at": run.created_at, "counts": counts}
+
+
+def validated_targets(text: str) -> list[str]:
+    try:
+        return parse_targets(text)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+async def task_or_404(db: AsyncSession, task_id: int, *, lock: bool = False) -> ScanTask:
+    task = await db.get(ScanTask, task_id, with_for_update=lock)
+    if task is None:
+        raise HTTPException(404, "Scan task not found")
+    return task
+
+
+async def summarize_runs(db: AsyncSession, runs: list[ScanTaskRun]) -> list[dict]:
+    counts: dict[int, dict[str, int]] = {run.id: {} for run in runs}
+    if counts:
+        rows = await db.execute(
+            select(ScanTaskTarget.run_id, effective_status, func.count()).where(
+                ScanTaskTarget.run_id.in_(counts)
+            ).group_by(ScanTaskTarget.run_id, effective_status)
+        )
+        for run_id, status, count in rows:
+            counts[run_id][status] = count
+    return [run_document(run, counts[run.id]) for run in runs]
+
+
+async def start_run(db: AsyncSession, task: ScanTask, config: BulkScanCreate, targets: list[str]) -> dict:
+    active = await db.scalar(
+        select(ScanTaskTarget.id).join(ScanTaskRun).where(
+            ScanTaskRun.task_id == task.id, effective_status.in_(ACTIVE)
+        ).limit(1)
+    )
+    if active is not None:
+        raise HTTPException(409, "This task already has an active run")
+
+    result = await queue_bulk_targets(db, config, targets, task_credential=True)
+    run = ScanTaskRun(task_id=task.id, name=task.name, configuration=task.configuration)
+    db.add(run)
+    await db.flush()
+    queued = {item["ip_address"]: item["scan_id"] for item in result["queued"]}
+    skipped = {item["ip_address"]: item["reason"] for item in result["skipped"]}
+    db.add_all([
+        ScanTaskTarget(run_id=run.id, ip_address=ip, scan_id=queued.get(ip),
+                       status="QUEUED" if ip in queued else "SKIPPED", error=skipped.get(ip))
+        for ip in targets
+    ])
+    counts = {status: count for status, count in (("QUEUED", len(queued)), ("SKIPPED", len(skipped))) if count}
+    return run_document(run, counts)
+
+
+@router.get("")
+async def list_tasks(db: Annotated[AsyncSession, Depends(get_session)],
+                     limit: Annotated[int, Query(ge=1, le=100)] = 25,
+                     offset: Annotated[int, Query(ge=0)] = 0):
+    tasks = (await db.scalars(select(ScanTask).order_by(ScanTask.id.desc()).offset(offset).limit(limit))).all()
+    latest = select(func.max(ScanTaskRun.id)).where(
+        ScanTaskRun.task_id.in_([task.id for task in tasks])
+    ).group_by(ScanTaskRun.task_id)
+    runs = (await db.scalars(select(ScanTaskRun).where(ScanTaskRun.id.in_(latest)))).all()
+    by_task = {run["task_id"]: run for run in await summarize_runs(db, runs)}
+    return {"items": [{**task_document(task), "latest_run": by_task.get(task.id)} for task in tasks],
+            "total": await db.scalar(select(func.count()).select_from(ScanTask))}
+
+
+@router.post("", status_code=201)
+async def create_task(data: TaskConfiguration, db: Annotated[AsyncSession, Depends(get_session)]):
+    targets = validated_targets(data.targets)
+    task = ScanTask(name=data.name, configuration=data.model_dump(mode="json", exclude={"name"}))
+    db.add(task)
+    await db.flush()
+    run = await start_run(db, task, data, targets)
+    document = {**task_document(task), "latest_run": run}
+    await db.commit()
+    return document
+
+
+@router.put("/{task_id}")
+async def edit_task(task_id: int, data: TaskConfiguration, db: Annotated[AsyncSession, Depends(get_session)]):
+    validated_targets(data.targets)
+    task = await task_or_404(db, task_id, lock=True)
+    await validate_bulk_credential(db, data)
+    task.name = data.name
+    task.configuration = data.model_dump(mode="json", exclude={"name"})
+    document = task_document(task)
+    await db.commit()
+    return document
+
+
+@router.post("/{task_id}/runs", status_code=202)
+async def rerun_task(task_id: int, db: Annotated[AsyncSession, Depends(get_session)]):
+    task = await task_or_404(db, task_id, lock=True)
+    config = BulkScanCreate.model_validate(task.configuration)
+    run = await start_run(db, task, config, validated_targets(config.targets))
+    await db.commit()
+    return run
+
+
+@router.get("/{task_id}/runs")
+async def task_runs(task_id: int, db: Annotated[AsyncSession, Depends(get_session)],
+                    limit: Annotated[int, Query(ge=1, le=100)] = 25,
+                    offset: Annotated[int, Query(ge=0)] = 0):
+    task = await task_or_404(db, task_id)
+    query = select(ScanTaskRun).where(ScanTaskRun.task_id == task_id)
+    runs = (await db.scalars(query.order_by(ScanTaskRun.id.desc()).offset(offset).limit(limit))).all()
+    total = await db.scalar(select(func.count()).select_from(query.subquery()))
+    return {"task": task_document(task), "items": await summarize_runs(db, runs), "total": total}
+
+
+async def run_details(db: AsyncSession, task_id: int, run_id: int) -> dict:
+    run = await db.scalar(select(ScanTaskRun).where(ScanTaskRun.id == run_id, ScanTaskRun.task_id == task_id))
+    if run is None:
+        raise HTTPException(404, "Task run not found")
+    rows = (await db.execute(
+        select(ScanTaskTarget, effective_status).where(ScanTaskTarget.run_id == run_id).order_by(ScanTaskTarget.id)
+    )).all()
+    counts: dict[str, int] = {}
+    targets = []
+    for row, status in rows:
+        counts[status] = counts.get(status, 0) + 1
+        targets.append({"ip_address": row.ip_address, "scan_id": row.scan_id, "status": status,
+                        "error": row.error if status == row.status else "Underlying scan was removed",
+                        "result": row.result or {}})
+    return {**run_document(run, counts), "targets_results": targets}
+
+
+@router.get("/{task_id}/runs/{run_id}")
+async def get_run(task_id: int, run_id: int, db: Annotated[AsyncSession, Depends(get_session)]):
+    return await run_details(db, task_id, run_id)
+
+
+@router.get("/{task_id}/runs/{run_id}/log.txt", response_class=PlainTextResponse)
+async def download_log(task_id: int, run_id: int, db: Annotated[AsyncSession, Depends(get_session)]):
+    run = await run_details(db, task_id, run_id)
+    return PlainTextResponse(
+        render_log(run), headers={
+            "Content-Disposition": f'attachment; filename="scan-task-{task_id}-run-{run_id}.txt"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.get("/{task_id}/log.txt")
+async def download_task_log(task_id: int, db: Annotated[AsyncSession, Depends(get_session)]):
+    task = await task_or_404(db, task_id)
+    title = " ".join(task.name.split())
+    last_id = await db.scalar(select(func.max(ScanTaskRun.id)).where(ScanTaskRun.task_id == task_id))
+    engine = db.bind
+
+    async def stream():
+        yield f"Inventory Scanner  |  Task #{task_id}  |  All runs\n{title}\n\n"
+        if last_id is None:
+            yield "No runs.\n"
+            return
+        after = 0
+        while after < last_id:
+            async with AsyncSession(bind=engine) as session:
+                run_id = await session.scalar(select(ScanTaskRun.id).where(
+                    ScanTaskRun.task_id == task_id, ScanTaskRun.id > after, ScanTaskRun.id <= last_id,
+                ).order_by(ScanTaskRun.id).limit(1))
+                if run_id is None:
+                    return
+                details = await run_details(session, task_id, run_id)
+            yield render_log(details) + "\n"
+            after = run_id
+
+    return StreamingResponse(stream(), media_type="text/plain", headers={
+        "Content-Disposition": f'attachment; filename="scan-task-{task_id}-all-runs.txt"',
+        "Cache-Control": "no-store",
+    })
+
+
+def render_log(run: dict) -> str:
+    def line(value) -> str:
+        # Keep each untrusted diagnostic on its own indented report line.
+        return " ".join(str(value).split())
+
+    def label(value: str) -> str:
+        return value.replace("_", " ").lower()
+
+    lines = [
+        f"Inventory Scanner  |  Task #{run['task_id']}  |  Run #{run['id']}",
+        "=" * 68,
+        f"Task:          {line(run['name'])}",
+        f"Queued at:     {run['created_at'].isoformat()}",
+        f"Platform:      {run['platform']} ({'WinRM' if run['platform'] == 'windows' else 'SSH'})",
+        f"Input targets: {line(run['targets'])}",
+        f"Projects:      {line(', '.join(run['projects']) or '—')}",
+        f"Tags:          {line(', '.join(run['tags']) or '—')}",
+        f"Expanded IPs:  {len(run['targets_results'])}",
+        "Status totals: " + ", ".join(f"{label(key)}: {value}" for key, value in sorted(run["counts"].items())),
+        "",
+        "PER-TARGET INVENTORY",
+        "=" * 68,
+    ]
+    for target in run["targets_results"]:
+        result = target["result"]
+        lines.append(f"{target['ip_address']}  |  {label(target['status'])}")
+        if target["scan_id"]:
+            lines.append(f"  Scan: #{target['scan_id']}")
+        for key in ("started_at", "finished_at", "hostname", "fqdn", "os"):
+            if result.get(key):
+                lines.append(f"  {label(key).capitalize()}: {line(result[key])}")
+        if target["status"] in {"SUCCESS", "PARTIAL_SUCCESS"}:
+            collected = {"software": result.get("software_count", 0), **result.get("collected", {})}
+            lines.append("  Collected: " + ", ".join(f"{section}: {count}" for section, count in collected.items()))
+            lines.append(f"  Collectors: {result.get('collectors_ok', 0)} successful, {result.get('collectors_failed', 0)} incomplete or failed")
+        if target["error"]:
+            lines.append(f"  Reason: {line(target['error'])}")
+        for entry in result.get("coverage", []):
+            lines.append(f"  - {line(entry['source'])} ({line(entry['collector'] or 'collector not available')}): {label(entry['status'] or 'unknown')}")
+        for entry in result.get("collector_errors", []):
+            lines.append(f"  ! {line(entry['collector'])}: {line(entry['error'])}")
+        lines.append("")
+    return "\n".join(lines) + "\n"
