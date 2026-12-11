@@ -19,6 +19,8 @@ export function TaskList({ refresh, selectedId, onSelect, onChange }: {
   const [total, setTotal] = useState(0);
   const [offset, setOffset] = useState(0);
   const [error, setError] = useState('');
+  const [deleteError, setDeleteError] = useState('');
+  const [deleting, setDeleting] = useState<number>();
   const [edit, setEdit] = useState<ScanTask>();
 
   useEffect(() => {
@@ -27,7 +29,12 @@ export function TaskList({ refresh, selectedId, onSelect, onChange }: {
     async function load() {
       try {
         const response = await api<{ items: ScanTask[]; total: number }>(`/scan-tasks?limit=${LIMIT}&offset=${offset}`);
-        if (current) { setTasks(response.items); setTotal(response.total); setError(''); }
+        if (current) {
+          if (!response.items.length && offset) {
+            setOffset(Math.max(0, Math.floor((response.total - 1) / LIMIT) * LIMIT));
+          }
+          setTasks(response.items); setTotal(response.total); setError('');
+        }
       } catch (e) {
         if (current) setError((e as Error).message);
       } finally {
@@ -38,8 +45,24 @@ export function TaskList({ refresh, selectedId, onSelect, onChange }: {
     return () => { current = false; clearTimeout(timer); };
   }, [offset, refresh]);
 
+  async function remove(task: ScanTask) {
+    if (!confirm(`Delete task "${task.name}" and its task reports? Collected asset inventories will be kept.`)) return;
+    setDeleteError('');
+    setDeleting(task.id);
+    try {
+      await api(`/scan-tasks/${task.id}`, { method: 'DELETE' });
+      if (selectedId === task.id) onSelect(undefined);
+      onChange();
+    } catch (e) {
+      setDeleteError((e as Error).message);
+    } finally {
+      setDeleting(undefined);
+    }
+  }
+
   const selected = tasks.find((task) => task.id === selectedId);
   return <>
+    {deleteError && <div className="alert error" role="alert">{deleteError} <button onClick={() => setDeleteError('')}>Dismiss</button></div>}
     {error && <div className="alert error" role="alert">{error}</div>}
     <div className="table-wrap workspace-table">
       <table className="compact-table">
@@ -51,7 +74,10 @@ export function TaskList({ refresh, selectedId, onSelect, onChange }: {
                 onClick={() => onSelect(task.id === selectedId ? undefined : task.id)}>{task.name}</button></td>
               <td>{fmt(task.latest_run?.created_at)}</td>
               <td>{task.latest_run ? <RunTotals counts={task.latest_run.counts} /> : '—'}</td>
-              <td><button className="quiet-action" onClick={() => setEdit(task)}>Edit</button></td>
+              <td><div className="compact-actions">
+                <button className="quiet-action" onClick={() => setEdit(task)}>Edit</button>
+                <button className="quiet-action danger-text" disabled={deleting !== undefined} onClick={() => remove(task)}>Delete</button>
+              </div></td>
             </tr>
           ))}
           {!tasks.length && <tr><td colSpan={4}><Empty text="No scan tasks" /></td></tr>}

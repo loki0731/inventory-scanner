@@ -1,3 +1,7 @@
+import json
+
+import json
+
 from app.collectors.base import Collector
 from app.domain.inventory import RawInventory
 
@@ -43,7 +47,8 @@ class LinuxSystemCollector(Collector):
         "printf '__CPU__\\n'; nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo ''; "
         "printf '__RAM__\\n'; awk '/MemTotal:/{print $2*1024}' /proc/meminfo 2>/dev/null; "
         "printf '__IP__\\n'; hostname -I 2>/dev/null | awk '{print $1}'; "
-        "printf '__UPTIME__\\n'; awk '{print int($1)}' /proc/uptime 2>/dev/null"
+        "printf '__UPTIME__\\n'; awk '{print int($1)}' /proc/uptime 2>/dev/null; "
+        "printf '__NETWORK__\\n'; ip -j address show 2>/dev/null || true"
     )
 
     async def collect(self, connection, inventory: RawInventory) -> None:
@@ -68,6 +73,23 @@ class LinuxSystemCollector(Collector):
         s.kernel = self._one_line(sections.get("kernel", []))
         s.architecture = self._one_line(sections.get("arch", []))
         s.ip_address = self._one_line(sections.get("ip", []))
+
+        try:
+            interfaces = json.loads("\n".join(sections.get("network", [])) or "[]")
+        except json.JSONDecodeError:
+            interfaces = []
+        s.network_interfaces = [
+            {
+                "name": item["ifname"],
+                "mac": item.get("address"),
+                "addresses": [
+                    f"{entry['local']}/{entry['prefixlen']}"
+                    for entry in item.get("addr_info", [])
+                    if entry.get("local") and entry.get("prefixlen") is not None
+                ],
+            }
+            for item in interfaces if item.get("ifname") and "LOOPBACK" not in item.get("flags", [])
+        ]
 
         cpu_raw = self._one_line(sections.get("cpu", []))
         s.cpu = cpu_raw if cpu_raw and cpu_raw.isdigit() else None

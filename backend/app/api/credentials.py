@@ -10,12 +10,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.auth import require_api_token
 from app.core.security import encrypt_secret
 from app.db.database import get_session
-from app.db.models import Asset, Credential
+from app.db.models import Asset, Credential, Scan, ScanTaskRun, ScanTaskTarget
 from app.schemas import (
     CredentialCreate,
     CredentialOut,
     CredentialUpdate,
 )
+
+from app.services.audit import audit
 
 logger = logging.getLogger(__name__)
 
@@ -124,31 +126,32 @@ async def update_credential(
 async def delete_credential(
     credential_id: int,
     db: AsyncSession = Depends(get_session),
+    detach: bool = False,
 ) -> None:
-    """Delete a credential that is no longer assigned to an asset."""
-    logger.info(f"Deleting credential {credential_id}")
-    
-    obj = await db.get(Credential, credential_id)
-    if not obj:
-        logger.warning(f"Credential {credential_id} not found")
-        raise HTTPException(status_code=404, detail="Credential not found")
-    
-    # Проверяем что нет активных скан-задач использующих эти учетные данные
-    used = await db.scalar(
-        select(Asset.id)
-        .where(Asset.credential_id == credential_id)
-        .limit(1)
+    credential = await db.get(Credential, credential_id, with_for_update=True)
+    if credential is None:
+        raise HTTPException(404, "Credential not found")
+
+    assigned = (await db.scalars(
+        select(Asset.id).where(Asset.credential_id == credential_id).order_by(Asset.id).with_for_update()
+    )).all()
+    if assigned and not detach:
+        raise HTTPException(409, "Credential is assigned to an asset")
+
+    active_asset_scan = await db.scalar(
+        select(Scan.id).where(Scan.asset_id.in_(assigned), Scan.status.in_(("QUEUED", "RUNNING"))).limit(1)
+    ) if assigned else None
+    active_task_scan = await db.scalar(
+        select(ScanTaskTarget.id).join(ScanTaskRun).where(
+            ScanTaskRun.configuration["credential_id"].as_integer() == credential_id,
+            ScanTaskTarget.scan_id.is_not(None),
+            ScanTaskTarget.status.in_(("QUEUED", "RUNNING")),
+        ).limit(1)
     )
-    
-    if used:
-        logger.warning(
-            f"Cannot delete credential {credential_id}, it's assigned to asset {used}"
-        )
-        raise HTTPException(
-            status_code=409,
-            detail="Credential is assigned to an asset",
-        )
-    
-    await db.delete(obj)
+    if active_asset_scan is not None or active_task_scan is not None:
+        raise HTTPException(409, "Cancel active scans before deleting this credential")
+
+    await db.delete(credential)
+    await audit(db, "credential.deleted", "credential", credential_id,
+                details={"unassigned_assets": len(assigned)})
     await db.commit()
-    logger.info(f"Credential {credential_id} deleted successfully")

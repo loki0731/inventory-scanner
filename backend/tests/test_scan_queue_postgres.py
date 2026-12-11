@@ -359,7 +359,7 @@ async def test_bulk_scan_reuses_targets_and_searches_project_labels(postgres, mo
         assert [item.target_ip for item in listing.items] == ["192.0.2.2", "192.0.2.1"]
         assert all(item.status == "QUEUED" for item in listing.items)
         assert not (await assets.list_assets(limit=100, offset=0, db=db)).items
-        assert (await assets.list_projects(db))["items"] == []
+        assert (await assets.list_projects(db))["items"] == [{"name": "Проект А", "count": 0}]
 
     success_id, failure_id = (row["asset_id"] for row in result["queued"])
 
@@ -507,3 +507,78 @@ async def test_named_scan_task_edit_rerun_and_report(postgres, monkeypatch):
 
         listing = (await client.get(base)).json()
         assert listing["items"][0]["latest_run"]["id"] == second.json()["id"]
+
+
+async def test_project_survives_member_move(postgres):
+    from app.schemas import AssetUpdate, ProjectCreate
+
+    sessions, _, _ = postgres
+    asset_id = await add_asset(sessions)
+    async with sessions() as db:
+        await assets.create_project(ProjectCreate(name="Empty project"), db)
+        assert (await assets.list_projects(db))["items"] == [{"name": "Empty project", "count": 0}]
+        await assets.update_asset(asset_id, AssetUpdate(projects=["Old", "Shared"]), db)
+        updated = await assets.update_asset(asset_id, AssetUpdate(projects=["New", "Shared"]), db)
+        assert updated.projects == ["New", "Shared"]
+        assert not (await assets.list_assets(limit=25, offset=0, project="Old", db=db)).items
+        assert (await assets.list_assets(limit=25, offset=0, project="New", db=db)).items[0].id == asset_id
+        assert (await assets.list_projects(db))["items"] == [
+            {"name": "Empty project", "count": 0}, {"name": "New", "count": 1},
+            {"name": "Old", "count": 0}, {"name": "Shared", "count": 1},
+        ]
+
+
+async def test_delete_credential_asset_and_task(postgres, monkeypatch):
+    from app.db.database import get_session
+    from app.db.models import Credential
+
+    sessions, _, _ = postgres
+    assigned_id = await add_asset(sessions)
+    async with sessions.begin() as db:
+        credential = Credential(name="to-delete", type="winrm_password",
+                                username="test", encrypted_secret="unused")
+        db.add(credential)
+        db.add(Asset(hostname="another-host", ip_address="192.0.2.2", platform="windows"))
+        await db.flush()
+        credential_id = credential.id
+        (await db.get(Asset, assigned_id)).credential_id = credential_id
+
+    async def override_session():
+        async with sessions() as db:
+            yield db
+
+    async def collect(scan_id, asset_id, started):
+        return queue.ScanResult("SUCCESS", payload={"asset": {"hostname": "another-host"}, "software": []})
+
+    monkeypatch.setattr(queue, "collect_scan", collect)
+    monkeypatch.setitem(app.dependency_overrides, get_session, override_session)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test",
+                           headers={"Authorization": f"Bearer {settings.api_token.get_secret_value()}"}) as client:
+        credential_path = f"/api/v1/credentials/{credential_id}"
+        assert (await client.delete(credential_path)).status_code == 409
+        created = await client.post("/api/v1/scan-tasks", json={
+            "name": "Task to delete", "targets": "192.0.2.2", "platform": "windows",
+            "credential_id": credential_id,
+        })
+        task_path = f"/api/v1/scan-tasks/{created.json()['id']}"
+        assert (await client.delete(task_path)).status_code == 409
+        blocked = await client.delete(credential_path + "?detach=true")
+        assert blocked.status_code == 409
+        assert "active scans" in blocked.json()["detail"]
+
+        async with sessions() as db:
+            target_id = await db.scalar(select(Asset.id).where(Asset.ip_address == "192.0.2.2"))
+        asset_path = f"/api/v1/assets/{target_id}"
+        assert (await client.delete(asset_path)).status_code == 409
+        assert await queue.process_next_scan(asyncio.Event())
+        assert (await client.delete(credential_path + "?detach=true")).status_code == 204
+        assert (await client.get(f"/api/v1/assets/{assigned_id}")).json()["credential_id"] is None
+        rerun = await client.post(task_path + "/runs")
+        assert rerun.status_code == 400
+        assert "replacement" in rerun.json()["detail"]
+
+        assert (await client.delete(task_path)).status_code == 204
+        assert (await client.get(task_path + "/runs")).status_code == 404
+        assert (await client.get(asset_path + "/inventory")).json()["asset"]["hostname"] == "another-host"
+        assert (await client.delete(asset_path)).status_code == 204
+        assert (await client.get(asset_path + "/inventory")).status_code == 404

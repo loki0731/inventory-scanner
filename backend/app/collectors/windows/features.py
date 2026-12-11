@@ -10,7 +10,7 @@ import logging
 import re
 
 from app.collectors.base import Collector
-from app.domain.inventory import CollectionStatus, RawInventory, SoftwareItem
+from app.domain.inventory import CollectionStatus, RawInventory
 
 logger = logging.getLogger(__name__)
 
@@ -97,21 +97,8 @@ try {
             ftype = (x.get("FeatureType") or "").strip()
             inventory.features.append({
                 "name": name, "display_name": display, "type": ftype,
-                "state": x.get("State"), "version": x.get("Version"),
+                "state": "Installed" if x.get("Installed") else x.get("State"), "version": x.get("Version"),
             })
-            if not x.get("Installed"):
-                continue
-            version = str(x["Version"]) if x.get("Version") else "unknown"
-            inventory.software.append(SoftwareItem(
-                name=display or name,
-                version=version,
-                vendor="Microsoft",
-                source="windows_feature",
-                source_package=name,
-                ecosystem="windows",
-                architecture="unknown",
-                evidence={"type": "windows_feature", "name": name, "feature_type": ftype},
-            ))
         return CollectionStatus.SUCCESS
 
     # Windows Capabilities без CVE-ценности
@@ -162,19 +149,6 @@ try {
                 "name": name, "display_name": display, "version": None if cap_ver == "installed" else cap_ver,
                 "state": x.get("State"),
             })
-            if x.get("State") != "Installed":
-                continue
-            inventory.software.append(SoftwareItem(
-                name=display or cap_name,
-                version=cap_ver,
-                version_upstream=cap_ver,
-                vendor="Microsoft",
-                source="windows_capability",
-                source_package=cap_name,
-                ecosystem="windows",
-                architecture="unknown",
-                evidence={"type": "windows_capability", "capability_name": name},
-            ))
         return CollectionStatus.SUCCESS
 
 

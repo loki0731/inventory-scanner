@@ -1,4 +1,4 @@
-export type Page = 'dashboard' | 'assets' | 'credentials' | 'scans' | 'inventory' | 'audit';
+export type Page = 'dashboard' | 'assets' | 'projects' | 'credentials' | 'scans' | 'inventory' | 'audit';
 
 export type WeeklySchedule = { weekday: number; time: string; timezone: string };
 
@@ -58,6 +58,10 @@ export type Software = {
   ecosystem?: string | null;
   architecture?: string | null;
   evidence?: unknown;
+  purl?: string | null;
+  source_package?: string | null;
+  version_upstream?: string | null;
+  observation_status?: string | null;
   first_seen?: string;
   last_seen?: string;
 };
@@ -75,9 +79,24 @@ export type InventoryHistoryEvent = {
 export type InventoryPayload = {
   asset?: {
     hostname?: string;
-    os?: { name?: string; version?: string };
+    fqdn?: string;
+    ip_address?: string;
+    serial_number?: string;
+    os?: {
+      name?: string; version?: string; full_version?: string; build?: string; architecture?: string;
+      display_version?: string; edition_id?: string; kernel?: string; domain?: string;
+      distribution_id?: string; ubr?: number;
+    };
   };
-  scan?: { finished_at?: string | null };
+  scan?: { finished_at?: string | null; status?: string };
+  network?: { interfaces: { name: string; mac?: string | null; addresses: string[] }[] };
+  system?: { cpu?: string; ram_bytes?: number; uptime_seconds?: number };
+  updates?: { kb: string; description?: string; installed_on?: string }[];
+  features?: { name: string; display_name?: string; state?: string; version?: string }[];
+  capabilities?: { name: string; display_name?: string; state?: string; version?: string }[];
+  drivers?: { name: string; provider?: string; version?: string; class?: string }[];
+  services?: { name: string; display_name?: string; state?: string; start_mode?: string; product_name?: string }[];
+  coverage?: Record<string, { status: string; collector?: string }>;
   schema_version?: string;
   software: Software[];
 };

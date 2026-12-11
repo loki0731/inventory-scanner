@@ -3,6 +3,8 @@
 import re
 from collections import defaultdict
 
+from app.domain.software_policy import is_inventory_software
+
 ALIASES = {
     "kaspersky application": "Kaspersky Application",
     "kaspersky endpoint security for windows": "Kaspersky Endpoint Security for Windows",
@@ -24,6 +26,8 @@ def consolidate_software(rows: list[dict]) -> list[dict]:
     windows = []
     result = []
     for row in rows:
+        if not is_inventory_software(row["name"], row.get("source") or ""):
+            continue
         if row.get("ecosystem") == "windows" and row.get("source") in PRIORITY and "sources" not in row:
             windows.append(row)
         else:

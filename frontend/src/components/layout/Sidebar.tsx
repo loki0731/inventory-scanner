@@ -3,6 +3,7 @@ import { NavLink } from 'react-router-dom';
 const ITEMS: [string, string, string][] = [
   ['/dashboard', 'Dashboard', '⌂'],
   ['/assets', 'Assets', '▣'],
+  ['/projects', 'Projects', '◇'],
   ['/credentials', 'Credentials', '◆'],
   ['/scans', 'Scan Tasks', '◷'],
   ['/inventory', 'Inventory', '☷'],

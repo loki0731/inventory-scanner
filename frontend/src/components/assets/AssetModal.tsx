@@ -11,13 +11,15 @@ type FormState = {
   ip_address: string;
   platform: 'linux' | 'windows';
   credential_id: string;
-  projects: string;
+  projects: string[];
   tags: string;
   description: string;
 };
 
-export function AssetModal({ asset, onClose, onSaved }: { asset: Asset | null; onClose: () => void; onSaved: () => void }) {
+export function AssetModal({ asset, initialProject, onClose, onSaved }: { asset: Asset | null; initialProject?: string; onClose: () => void; onSaved: () => void }) {
   const [creds, setCreds] = useState<Credential[]>([]);
+  const [projects, setProjects] = useState<string[]>([]);
+  const [projectName, setProjectName] = useState('');
   const [form, setForm] = useState<FormState>(
     asset
       ? {
@@ -26,20 +28,29 @@ export function AssetModal({ asset, onClose, onSaved }: { asset: Asset | null; o
           ip_address: asset.ip_address,
           platform: asset.platform,
           credential_id: asset.credential_id ? String(asset.credential_id) : '',
-          projects: asset.projects.join(', '),
+          projects: initialProject && !asset.projects.includes(initialProject) ? [...asset.projects, initialProject] : asset.projects,
           tags: asset.tags.join(', '),
           description: asset.description || '',
         }
       : {
           hostname: '', fqdn: '', ip_address: '', platform: 'linux',
-          credential_id: '', projects: '', tags: '', description: '',
+          credential_id: '', projects: initialProject ? [initialProject] : [], tags: '', description: '',
         }
   );
   const [err, setErr] = useState('');
 
   useEffect(() => {
     api<{ items: Credential[] }>('/credentials?limit=500').then((x) => setCreds(x.items)).catch(() => {});
+    api<{ items: { name: string }[] }>('/assets/projects').then((x) => setProjects(x.items.map(({ name }) => name))).catch((e) => setErr(e.message));
   }, []);
+
+  function addProject() {
+    const name = projectName.trim();
+    if (!name || form.projects.includes(name)) return;
+    if (form.projects.length >= 50) { setErr('An asset can belong to at most 50 projects.'); return; }
+    setForm({ ...form, projects: [...form.projects, name] });
+    setProjectName('');
+  }
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -49,7 +60,6 @@ export function AssetModal({ asset, onClose, onSaved }: { asset: Asset | null; o
         hostname: form.hostname.trim() || form.ip_address.trim(),
         fqdn: form.fqdn.trim() || null,
         credential_id: form.credential_id ? Number(form.credential_id) : null,
-        projects: parseLabels(form.projects),
         tags: parseLabels(form.tags),
       };
       if (asset) await api(`/assets/${asset.id}`, { method: 'PUT', body: JSON.stringify(payload) });
@@ -84,8 +94,21 @@ export function AssetModal({ asset, onClose, onSaved }: { asset: Asset | null; o
             {creds.map((c) => <option key={c.id} value={c.id}>{c.name} · {c.type}</option>)}
           </select>
         </Field>
-        <Field label="Projects (comma-separated)">
-          <input value={form.projects} onChange={(e) => setForm({ ...form, projects: e.target.value })} />
+        <Field label="Project membership" full>
+          <div className="asset-labels membership-list">
+            {form.projects.map((name) => <button key={name} type="button" className="project-chip"
+              aria-label={`Remove project ${name}`}
+              onClick={() => setForm({ ...form, projects: form.projects.filter((project) => project !== name) })}>{name} ×</button>)}
+          </div>
+          <div className="membership-entry">
+            <input aria-label="Project name" list="available-asset-projects" maxLength={100} value={projectName}
+              placeholder="Choose or enter a project" onChange={(e) => setProjectName(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter' && projectName.trim()) { e.preventDefault(); addProject(); } }} />
+            <datalist id="available-asset-projects">
+              {projects.filter((name) => !form.projects.includes(name)).map((name) => <option key={name} value={name} />)}
+            </datalist>
+            <button type="button" disabled={!projectName.trim()} onClick={addProject}>Assign</button>
+          </div>
         </Field>
         <Field label="Tags (comma-separated)">
           <input value={form.tags} onChange={(e) => setForm({ ...form, tags: e.target.value })} />

@@ -11,6 +11,7 @@ from app.core.auth import require_api_token
 from app.db.database import get_session
 from app.db.models import ScanTask, ScanTaskRun, ScanTaskTarget
 from app.schemas import BulkScanCreate
+from app.services.audit import audit
 
 router = APIRouter(prefix="/api/v1/scan-tasks", dependencies=[Depends(require_api_token)])
 
@@ -61,13 +62,17 @@ async def summarize_runs(db: AsyncSession, runs: list[ScanTaskRun]) -> list[dict
     return [run_document(run, counts[run.id]) for run in runs]
 
 
-async def start_run(db: AsyncSession, task: ScanTask, config: BulkScanCreate, targets: list[str]) -> dict:
+async def task_has_active_run(db: AsyncSession, task_id: int) -> bool:
     active = await db.scalar(
         select(ScanTaskTarget.id).join(ScanTaskRun).where(
-            ScanTaskRun.task_id == task.id, effective_status.in_(ACTIVE)
+            ScanTaskRun.task_id == task_id, effective_status.in_(ACTIVE)
         ).limit(1)
     )
-    if active is not None:
+    return active is not None
+
+
+async def start_run(db: AsyncSession, task: ScanTask, config: BulkScanCreate, targets: list[str]) -> dict:
+    if await task_has_active_run(db, task.id):
         raise HTTPException(409, "This task already has an active run")
 
     result = await queue_bulk_targets(db, config, targets, task_credential=True)
@@ -121,6 +126,16 @@ async def edit_task(task_id: int, data: TaskConfiguration, db: Annotated[AsyncSe
     document = task_document(task)
     await db.commit()
     return document
+
+
+@router.delete("/{task_id}", status_code=204)
+async def delete_task(task_id: int, db: Annotated[AsyncSession, Depends(get_session)]) -> None:
+    task = await task_or_404(db, task_id, lock=True)
+    if await task_has_active_run(db, task.id):
+        raise HTTPException(409, "Cancel active scans in Individual runs before deleting this task")
+    await db.delete(task)
+    await audit(db, "scan_task.deleted", "scan_task", task_id)
+    await db.commit()
 
 
 @router.post("/{task_id}/runs", status_code=202)

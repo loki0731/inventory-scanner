@@ -21,6 +21,7 @@ import json
 import re
 
 from app.domain.inventory import RawInventory
+from app.domain.software_policy import is_inventory_software
 from app.core.config import settings
 
 
@@ -77,6 +78,8 @@ def normalize(
             continue
 
         source = _clean_str(item.source) or "unknown"
+        if not is_inventory_software(name, source):
+            continue
         ecosystem = _clean_str(item.ecosystem) or "system"
         arch = _clean_str(item.architecture) or "unknown"
         version = (_clean_str(item.version) or "").strip() or "unknown"
@@ -158,6 +161,7 @@ def normalize(
                 **platform_data,
             },
         },
+        "network": {"interfaces": s.network_interfaces},
         "system": {
             "cpu": s.cpu,
             "ram_bytes": s.ram_bytes,
@@ -190,6 +194,7 @@ def fingerprint(payload: dict) -> str:
     stable = {
         "asset": payload.get("asset"),
         "system": payload.get("system"),
+        "network": payload.get("network"),
         "software": [
             {key: value for key, value in item.items() if key not in {"last_seen", "first_seen", "updated_at"}}
             for item in (payload.get("software") or [])

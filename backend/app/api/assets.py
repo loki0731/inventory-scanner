@@ -4,18 +4,21 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.dialects.postgresql import insert
 
 from app.core.auth import require_api_token
 from app.db.database import get_session
-from app.db.models import Asset, Credential, Scan, utcnow
+from app.db.models import Asset, Credential, Project, Scan, utcnow
 from app.schemas import (
     AssetCreate,
     AssetOut,
     AssetUpdate,
     BulkScanCreate,
     Page,
+    ProjectCreate,
     ScanCreateOut,
 )
+from app.services.audit import audit
 from app.services.scan_queue import ActiveScanError, AssetNotFoundError, create_scan, enqueue_scan
 
 
@@ -80,7 +83,24 @@ async def list_projects(db: AsyncSession = Depends(get_session)):
     unassigned = await db.scalar(select(func.count()).select_from(Asset).where(
         Asset.pending_discovery.is_(False), func.json_array_length(Asset.projects) == 0
     ))
-    return {"items": [dict(row) for row in rows], "unassigned": unassigned}
+    counts = {row["name"]: row["count"] for row in rows}
+    for name in (await db.scalars(select(Project.name))).all():
+        counts.setdefault(name, 0)
+    return {"items": [{"name": name, "count": counts[name]} for name in sorted(counts, key=str.casefold)],
+            "unassigned": unassigned}
+
+
+async def register_projects(db: AsyncSession, names: list[str]) -> None:
+    if names:
+        await db.execute(insert(Project).values([{"name": name} for name in sorted(set(names))])
+                         .on_conflict_do_nothing())
+
+
+@router.post("/projects", status_code=201)
+async def create_project(data: ProjectCreate, db: AsyncSession = Depends(get_session)):
+    await register_projects(db, [data.name])
+    await db.commit()
+    return {"name": data.name}
 
 
 @router.post("", response_model=AssetOut, status_code=201)
@@ -105,6 +125,7 @@ async def create_asset(
 
     values["ip_address"] = str(data.ip_address)
 
+    await register_projects(db, data.projects)
     obj = Asset(**values)
 
     db.add(obj)
@@ -156,7 +177,9 @@ async def bulk_scan(data: BulkScanCreate, db: AsyncSession = Depends(get_session
 
 async def validate_bulk_credential(db: AsyncSession, data: BulkScanCreate) -> None:
     credential = await db.get(Credential, data.credential_id, with_for_update={"read": True})
-    if not credential or (credential.type == "winrm_password") != (data.platform == "windows"):
+    if credential is None:
+        raise HTTPException(400, "Selected credential no longer exists. Choose a replacement.")
+    if (credential.type == "winrm_password") != (data.platform == "windows"):
         raise HTTPException(400, "Credential must match the selected platform")
 
 
@@ -172,6 +195,7 @@ async def queue_bulk_targets(
     if len(existing) != len(by_address):
         raise HTTPException(409, "Multiple existing assets share an address in this request")
 
+    await register_projects(db, data.projects)
     queued = []
     skipped = []
     for address in targets:
@@ -272,6 +296,8 @@ async def update_asset(
 
     if "schedule" in values and values["schedule"] != obj.schedule:
         obj.last_scheduled_at = None
+    if "projects" in values:
+        await register_projects(db, values["projects"])
     for key, value in values.items():
         setattr(obj, key, value)
 
@@ -287,18 +313,18 @@ async def delete_asset(
     asset_id: int,
     db: AsyncSession = Depends(get_session),
 ):
-    obj = await db.get(Asset, asset_id)
-
-    if not obj:
-        raise HTTPException(
-            status_code=404,
-            detail="Asset not found",
-        )
-
+    obj = await db.get(Asset, asset_id, with_for_update=True)
+    if obj is None:
+        raise HTTPException(404, "Asset not found")
+    active = await db.scalar(select(Scan.id).where(
+        Scan.asset_id == asset_id, Scan.status.in_(("QUEUED", "RUNNING")),
+    ).limit(1))
+    if active is not None:
+        raise HTTPException(409, "Cancel active scans before deleting this asset")
     await db.delete(obj)
+    await audit(db, "asset.deleted", "asset", asset_id)
     await db.commit()
 
-    return None
 
 
 @router.post(

@@ -30,6 +30,13 @@ class WindowsSystemCollector(Collector):
         "$ip=(Get-NetIPAddress -AddressFamily IPv4"
         "  | Where-Object{$_.IPAddress -notmatch '^(127|169\\.254)' -and $_.PrefixOrigin -ne 'WellKnown'}"
         "  | Sort-Object InterfaceIndex | Select-Object -First 1 -ExpandProperty IPAddress);"
+        "$addresses=Get-NetIPAddress | Where-Object{$_.IPAddress -notin @('127.0.0.1','::1')};"
+        "$interfaces=@(Get-NetAdapter | Sort-Object ifIndex | ForEach-Object {"
+        "  $adapter=$_;"
+        "  [pscustomobject]@{name=$adapter.Name;mac=$adapter.MacAddress;"
+        "    addresses=@($addresses | Where-Object{$_.InterfaceIndex -eq $adapter.ifIndex} |"
+        "      ForEach-Object { '{0}/{1}' -f $_.IPAddress,$_.PrefixLength })}"
+        "});"
         "$uptime=[int](((Get-Date) - $o.LastBootUpTime).TotalSeconds);"
         "[pscustomobject]@{"
         "  Hostname=$env:COMPUTERNAME;"
@@ -46,8 +53,8 @@ class WindowsSystemCollector(Collector):
         "  CPUCores=$c.NumberOfLogicalProcessors;"
         "  Serial=$b.SerialNumber;"
         "  IPAddress=$ip;"
-        "  UptimeSeconds=$uptime"
-        "} | ConvertTo-Json -Compress"
+        "  UptimeSeconds=$uptime;Interfaces=$interfaces"
+        "} | ConvertTo-Json -Compress -Depth 5"
     )
 
     async def collect(self, connection, inventory: RawInventory) -> None:
@@ -73,6 +80,7 @@ class WindowsSystemCollector(Collector):
         s.ram_bytes = d.get("RAM")
         s.ip_address = d.get("IPAddress")
         s.serial_number = d.get("Serial")
+        s.network_interfaces = d.get("Interfaces") or []
         s.uptime_seconds = d.get("UptimeSeconds")
 
         cpu_name = d.get("CPUName") or ""

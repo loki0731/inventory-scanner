@@ -24,6 +24,7 @@ from app.db.models import (
     Asset, Credential, InventoryEvent, InventorySnapshot, Scan, ScanTaskRun, ScanTaskTarget, Software,
 )
 from app.domain.inventory import CollectionStatus, RawInventory
+from app.domain.software_policy import is_inventory_software
 from app.connections.ssh import SSHConnection
 from app.connections.winrm import WinRMConnection
 from app.connections.base import Connection
@@ -203,6 +204,7 @@ async def save_inventory(db: AsyncSession, scan: Scan, asset: Asset, payload: di
             "ecosystem": row.ecosystem, "package_source": row.package_source,
         }
         for row in active
+        if is_inventory_software(row.name, row.source)
         for item in [jsonable_encoder(software_document(row))]
     ]
     baseline = (

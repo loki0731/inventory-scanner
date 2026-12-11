@@ -30,6 +30,7 @@ class SystemInfo:
     ram_bytes: int | None = None
     serial_number: str | None = None
     uptime_seconds: int | None = None
+    network_interfaces: list[dict] = field(default_factory=list)
 
 
 @dataclass

@@ -4,6 +4,7 @@ import { Page } from '../../types';
 const TITLES: Record<Page, string> = {
   dashboard: 'Dashboard',
   assets: 'Assets',
+  projects: 'Projects',
   credentials: 'Credentials',
   scans: 'Scan Tasks',
   inventory: 'Inventory',

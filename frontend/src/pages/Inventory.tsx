@@ -1,146 +1,240 @@
-import { useEffect, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { ReactNode, useEffect, useState } from 'react';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api, downloadExport } from '../api/client';
 import { Asset, InventoryHistoryEvent, InventoryPayload, Software } from '../types';
+import { AssetModal } from '../components/assets/AssetModal';
 import { Changes } from '../components/inventory/Changes';
-import { SortDirection, SortHeading } from '../components/common/SortHeading';
 import { Badge } from '../components/common/Badge';
 import { Empty } from '../components/common/Empty';
-import { fmt } from '../utils/format';
+import { Loader } from '../components/common/Loader';
+import { Pagination } from '../components/common/Pagination';
+import { SortDirection, SortHeading } from '../components/common/SortHeading';
+import { fmt, formatSchedule, formatStatus, statusClass } from '../utils/format';
+
+type Tab = 'overview' | 'software' | 'updates' | 'components' | 'changes';
+type HostData = { asset: Asset; payload: InventoryPayload; history: InventoryHistoryEvent[] };
+const PAGE = 25;
+
+function Facts({ title, rows }: { title: string; rows: [string, ReactNode][] }) {
+  return <section className="panel host-facts">
+    <h3>{title}</h3>
+    <dl>{rows.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value ?? '—'}</dd></div>)}</dl>
+  </section>;
+}
+
+function InventoryTable({ headers, rows, empty }: { headers: ReactNode[]; rows: ReactNode[][]; empty: string }) {
+  return rows.length ? <div className="table-wrap">
+    <table className="compact-table">
+      <thead><tr>{headers.map((title) => typeof title === "string" ? <th key={title}>{title}</th> : title)}</tr></thead>
+      <tbody>{rows.map((row, i) => <tr key={i}>{row.map((cell, j) => <td key={j}>{cell ?? '—'}</td>)}</tr>)}</tbody>
+    </table>
+  </div> : <Empty text={empty} />;
+}
+
+function HostOverview({ asset, payload }: Pick<HostData, 'asset' | 'payload'>) {
+  const identity = payload.asset;
+  const os = identity?.os;
+  const interfaces = payload.network?.interfaces || [];
+  const memory = payload.system?.ram_bytes;
+  return <>
+    <div className="host-grid">
+      <Facts title="Host identity" rows={[
+        ['Hostname', asset.hostname], ['FQDN', asset.fqdn || identity?.fqdn], ['Scan target', asset.ip_address],
+        ['Reported IP', identity?.ip_address], ['Domain / workgroup', os?.domain],
+        ['Projects', asset.projects.join(', ') || 'Unassigned'], ['Tags', asset.tags.join(', ') || '—'],
+        ['Description', asset.description || '—'],
+      ]} />
+      <Facts title="Operating system" rows={[
+        ['Product', os?.name], ['Version', os?.full_version || os?.version], ['Build', os?.build],
+        ['Update revision (UBR)', os?.ubr], ['Edition', os?.edition_id], ['Release', os?.display_version],
+        ['Architecture', os?.architecture], ['Kernel', os?.kernel], ['Distribution', os?.distribution_id],
+      ]} />
+      <Facts title="Host and collection" rows={[
+        ['CPU', payload.system?.cpu], ['Memory', memory != null ? `${(memory / 2 ** 30).toFixed(1)} GiB` : undefined],
+        ['Serial number', identity?.serial_number],
+        ['Last inventory', fmt(payload.scan?.finished_at || asset.last_scan_at)],
+        ['Last scan status', <span className={statusClass(asset.last_scan_status ?? undefined)}>{formatStatus(asset.last_scan_status)}</span>],
+        ['Schedule', asset.enabled ? formatSchedule(asset.schedule) : 'Paused'],
+      ]} />
+    </div>
+    <section className="panel host-section">
+      <div className="list-toolbar"><h3>Network interfaces</h3></div>
+      <InventoryTable headers={['Interface', 'IP addresses / prefix', 'MAC address']}
+        rows={interfaces.map((item) => [item.name, <code>{item.addresses.join(' · ') || '—'}</code>, item.mac])}
+        empty="No network interfaces recorded for this inventory" />
+    </section>
+    {payload.coverage && Object.keys(payload.coverage).length > 0 && <section className="panel host-section">
+      <div className="list-toolbar"><h3>Collection coverage</h3></div>
+      <InventoryTable headers={['Source', 'Collector', 'Status']}
+        rows={Object.entries(payload.coverage).map(([source, info]) => [source, info.collector, formatStatus(info.status)])}
+        empty="No collection coverage" />
+    </section>}
+  </>;
+}
+
+function SoftwareTab({ software }: { software: Software[] }) {
+  const [query, setQuery] = useState('');
+  const [source, setSource] = useState('');
+  const [offset, setOffset] = useState(0);
+  const [sort, setSort] = useState<{ field: 'name' | 'vendor'; direction: SortDirection }>();
+  const sourcesFor = (item: Software) => item.sources?.length ? item.sources : [item.source || 'unknown'];
+  const sources = [...new Set(software.flatMap(sourcesFor))].sort();
+  const search = query.trim().toLowerCase();
+  const filtered = software.filter((item) =>
+    (!source || sourcesFor(item).includes(source)) &&
+    [item.name, item.vendor, item.version, item.version_upstream, item.purl, item.source_package, item.package_source]
+      .join(' ').toLowerCase().includes(search));
+  if (sort) {
+    filtered.sort((a, b) => (a[sort.field] || '').localeCompare(b[sort.field] || '') *
+      (sort.direction === 'ascending' ? 1 : -1));
+  }
+  function heading(field: 'name' | 'vendor', label: string) {
+    return <SortHeading key={field} label={label} direction={sort?.field === field ? sort.direction : undefined}
+      onClick={() => {
+        setSort({ field, direction: sort?.field === field && sort.direction === 'ascending' ? 'descending' : 'ascending' });
+        setOffset(0);
+      }} />;
+  }
+  return <>
+    <div className="list-toolbar">
+      <input type="search" aria-label="Search software" placeholder="Search product, vendor, version or package" value={query} onChange={(e) => { setQuery(e.target.value); setOffset(0); }} />
+      <select aria-label="Filter software by source" value={source} onChange={(e) => { setSource(e.target.value); setOffset(0); }}>
+        <option value="">All sources</option>{sources.map((item) => <option key={item}>{item}</option>)}
+      </select>
+    </div>
+    <InventoryTable headers={[heading('name', 'Software / package'), 'Installed version', heading('vendor', 'Vendor'), 'Source', 'Arch', 'Last seen']}
+      rows={filtered.slice(offset, offset + PAGE).map((item) => [
+        <div className="primary-cell">
+          <strong>{item.name}</strong>
+          {(item.purl || item.source_package || item.package_source) && <span>{item.purl || item.source_package || item.package_source}</span>}
+          {item.observation_status === 'STALE' && <span>Last known · not verified in latest scan</span>}
+        </div>,
+        !item.version || ['unknown', 'installed'].includes(item.version.toLowerCase()) ? <span className="muted">Version unavailable</span> : <>
+          <code>{item.version}</code>{item.version_upstream && item.version_upstream !== item.version && <small className="cell-meta">Upstream {item.version_upstream}</small>}
+        </>,
+        item.vendor, <Badge text={sourcesFor(item).join(', ')} />, item.architecture, fmt(item.last_seen),
+      ])}
+      empty="No matching software" />
+    <Pagination offset={offset} limit={PAGE} total={filtered.length} onPage={setOffset} />
+  </>;
+}
+
+function Components({ payload }: { payload: InventoryPayload }) {
+  const roles = [
+    ...(payload.features || []).map((item) => ({ ...item, type: 'Role / feature' })),
+    ...(payload.capabilities || []).map((item) => ({ ...item, type: 'Capability' })),
+  ].filter((item) => !item.state || item.state.toLowerCase() === 'installed');
+  return <div className="host-components">
+    <h3>Installed roles and capabilities</h3>
+    <InventoryTable headers={['Component', 'Identifier', 'Type']}
+      rows={roles.map((item) => [item.display_name || item.name, item.name, item.type])} empty="No installed roles or capabilities recorded" />
+    <h3>Services</h3>
+    <InventoryTable headers={['Service', 'Product', 'State', 'Startup']}
+      rows={(payload.services || []).map((item) => [item.display_name || item.name, item.product_name, item.state, item.start_mode])}
+      empty="No services recorded" />
+    <h3>Drivers</h3>
+    <InventoryTable headers={['Driver', 'Provider', 'Version', 'Class']}
+      rows={(payload.drivers || []).map((item) => [item.name, item.provider, item.version, item.class])}
+      empty="No drivers recorded" />
+  </div>;
+}
 
 export function Inventory() {
   const navigate = useNavigate();
-  const { assetId: routeAssetId } = useParams();
-
-  const [assets, setAssets] = useState<Asset[]>([]);
-  const [id, setId] = useState(routeAssetId || '');
-  const [payload, setPayload] = useState<InventoryPayload>();
-  const [history, setHistory] = useState<InventoryHistoryEvent[]>([]);
-  const [tab, setTab] = useState<'software' | 'changes'>('software');
-  const [sort, setSort] = useState<{ field: 'name' | 'vendor'; direction: SortDirection }>();
-  const [search, setSearch] = useState('');
-  const [source, setSource] = useState('');
-  const [err, setErr] = useState('');
-
-  useEffect(() => {
-    api<{ items: Asset[] }>('/assets?limit=500').then((x) => setAssets(x.items)).catch((e) => setErr(e.message));
-  }, []);
+  const { assetId } = useParams();
+  const [params] = useSearchParams();
+  const project = params.get('project');
+  const initialTab = params.get('tab') === 'software' ? 'software' : 'overview';
+  const [tab, setTab] = useState<Tab>(initialTab);
+  const [data, setData] = useState<HostData>();
+  const [modal, setModal] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  const [error, setError] = useState('');
+  const [query, setQuery] = useState('');
+  const [choices, setChoices] = useState<Asset[]>([]);
 
   useEffect(() => {
-    if (routeAssetId) {
-      setId(routeAssetId);
-      load(Number(routeAssetId));
-    }
-  }, [routeAssetId]);
+    if (assetId) return;
+    let current = true;
+    const url = new URLSearchParams({ q: query.trim(), limit: '25' });
+    const timer = setTimeout(() => {
+      api<{ items: Asset[] }>(`/assets?${url}`).then(({ items }) => { if (current) setChoices(items); })
+        .catch((e) => { if (current) setError(e.message); });
+    }, query ? 180 : 0);
+    return () => { current = false; clearTimeout(timer); };
+  }, [assetId, query]);
 
-  const load = async (n?: number) => {
-    const aid = n || Number(id);
-    if (!aid) return;
+  useEffect(() => {
+    setTab(initialTab);
+  }, [assetId, initialTab]);
+
+  useEffect(() => {
+    if (!assetId) return;
+    let current = true;
+    setError('');
+    Promise.all([
+      api<Asset>(`/assets/${assetId}`),
+      api<InventoryPayload>(`/assets/${assetId}/inventory`),
+      api<{ items: InventoryHistoryEvent[] }>(`/assets/${assetId}/inventory/history?limit=100`),
+    ]).then(([asset, payload, history]) => {
+      if (current) setData({ asset, payload, history: history.items });
+    }).catch((e) => { if (current) setError(e.message); });
+    return () => { current = false; };
+  }, [assetId, refresh]);
+
+  const host = data && String(data.asset.id) === assetId ? data : undefined;
+  async function remove(asset: Asset) {
+    if (!confirm(`Delete "${asset.hostname}" and its inventory history?`)) return;
     try {
-      const [p, h] = await Promise.all([
-        api<InventoryPayload>(`/assets/${aid}/inventory`),
-        api<{ items: InventoryHistoryEvent[] }>(`/assets/${aid}/inventory/history?limit=100`),
-      ]);
-      setPayload(p);
-      setHistory(h.items);
+      await api(`/assets/${asset.id}`, { method: 'DELETE' });
+      navigate(project === null ? '/inventory' : `/projects?${new URLSearchParams({ project })}`);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : 'Failed to load inventory');
+      setError((e as Error).message);
     }
-  };
-
-  const software: Software[] = payload?.software || [];
-  const sources = [...new Set(software.flatMap((x) => x.sources || [x.source || 'unknown']))] as string[];
-  const filtered = software.filter((x) =>
-    [x.name, x.version, x.vendor, x.source, x.package_source].join(' ').toLowerCase().includes(search.toLowerCase())
-    && (source ? (x.sources || [x.source || 'unknown']).includes(source) : true)
-  );
-
-  if (sort) filtered.sort((a, b) =>
-    (a[sort.field] || '').localeCompare(b[sort.field] || '') * (sort.direction === 'ascending' ? 1 : -1),
-  );
-  function sortBy(field: 'name' | 'vendor') {
-    setSort({ field, direction: sort?.field === field && sort.direction === 'ascending' ? 'descending' : 'ascending' });
   }
 
-  return (
-    <>
-      <div className="page-head">
-        <div>
-          <h2>Inventory</h2>
-          <p>Normalized software inventory and observed changes.</p>
-        </div>
-        {id && (
-          <div className="actions">
-            <button onClick={() => downloadExport(Number(id), 'json').catch((error) => setErr(error.message))}>Export JSON</button>
-            <button onClick={() => downloadExport(Number(id), 'csv').catch((error) => setErr(error.message))}>Export CSV</button>
-          </div>
-        )}
+  const tabs: [Tab, string][] = [['overview', 'Overview'], ['software', 'Software'], ['updates', 'Updates'], ['components', 'OS components'], ['changes', 'Changes']];
+  return <>
+    <div className="page-head">
+      <div>
+        {assetId && <Link className="back-link" to={project === null ? '/inventory' : `/projects?${new URLSearchParams({ project })}`}>
+          ‹ {project === null ? 'Inventory' : project || 'Unassigned'}
+        </Link>}
+        <h2>{host?.asset.hostname || 'Inventory'}</h2>
+        {host && <p>{host.asset.ip_address}{host.payload.asset?.os?.name ? ` · ${host.payload.asset.os.name}` : ''}</p>}
       </div>
-
-      {err && <div className="alert error">{err}</div>}
-
-      <section className="panel inventory-selector">
-        <select value={id} onChange={(e) => { setId(e.target.value); if (e.target.value) navigate(`/inventory/${e.target.value}`); }}>
-          <option value="">Select asset…</option>
-          {assets.map((a) => <option key={a.id} value={a.id}>{a.hostname} · {a.ip_address}</option>)}
-        </select>
-        <button className="primary" disabled={!id} onClick={() => load()}>Load inventory</button>
+      {host && <div className="actions">
+        <button onClick={() => setModal(true)}>Edit target</button>
+        <button className="danger-text" onClick={() => remove(host.asset)}>Delete asset</button>
+        <button onClick={() => downloadExport(host.asset.id, 'json').catch((e) => setError(e.message))}>Export JSON</button>
+        <button onClick={() => downloadExport(host.asset.id, 'csv').catch((e) => setError(e.message))}>Export CSV</button>
+      </div>}
+    </div>
+    {error && <div className="alert error" role="alert">{error}</div>}
+    {!assetId && <section className="panel list-panel">
+      <div className="list-toolbar"><h3>Select a host</h3><input type="search" aria-label="Find a host" placeholder="Search hostname, IP or project" value={query} onChange={(e) => setQuery(e.target.value)} /></div>
+      <InventoryTable headers={['Host', 'IP address', 'Projects']} rows={choices.map((item) => [
+        <button className="table-link" onClick={() => navigate(`/inventory/${item.id}`)}>{item.hostname}</button>, item.ip_address, item.projects.join(', ') || '—',
+      ])} empty="No matching hosts" />
+    </section>}
+    {assetId && !host && !error && <Loader />}
+    {host && <>
+      <section className="panel host-tabs">
+        <div className="tabs">
+          {tabs.map(([key, label]) => <button key={key} className={tab === key ? 'tab-active' : ''} onClick={() => setTab(key)}>
+            {label}{key === 'software' && <em>{host.payload.software.length}</em>}
+          </button>)}
+        </div>
+        {tab === 'software' && <SoftwareTab key={assetId} software={host.payload.software} />}
+        {tab === 'updates' && <InventoryTable headers={['Update / KB', 'Description', 'Installed on']}
+          rows={(host.payload.updates || []).map((item) => [item.kb, item.description, item.installed_on])}
+          empty="No updates recorded for this inventory" />}
+        {tab === 'components' && <Components payload={host.payload} />}
+        {tab === 'changes' && <Changes events={host.history} />}
       </section>
-
-      {payload && (
-        <>
-          <div className="inventory-summary">
-            <div><span>Asset</span><strong>{payload.asset?.hostname || `#${id}`}</strong></div>
-            <div><span>OS</span><strong>{payload.asset?.os?.name || '—'} {payload.asset?.os?.version || ''}</strong></div>
-            <div><span>Software</span><strong>{software.length}</strong></div>
-            <div><span>Schema</span><strong>{payload.schema_version || '1.0'}</strong></div>
-            <div><span>Collected</span><strong>{fmt(payload.scan?.finished_at)}</strong></div>
-          </div>
-
-          <section className="panel">
-            <div className="tabs">
-              <button className={tab === 'software' ? 'tab-active' : ''} onClick={() => setTab('software')}>Software <em>{software.length}</em></button>
-              <button className={tab === 'changes' ? 'tab-active' : ''} onClick={() => setTab('changes')}>Changes <em>{history.length}</em></button>
-            </div>
-
-            {tab === 'software' ? (
-              <>
-                <div className="toolbar filters">
-                  <input placeholder="Search software, vendor, version…" value={search} onChange={(e) => setSearch(e.target.value)} />
-                  <select value={source} onChange={(e) => setSource(e.target.value)}>
-                    <option value="">All sources</option>
-                    {sources.map((s) => <option key={s}>{s}</option>)}
-                  </select>
-                  <span>{filtered.length} items</span>
-                </div>
-                <div className="table-wrap">
-                  <table>
-                    <thead>
-                      <tr><SortHeading label="Software" direction={sort?.field === 'name' ? sort.direction : undefined} onClick={() => sortBy('name')} /><th>Version</th><SortHeading label="Vendor" direction={sort?.field === 'vendor' ? sort.direction : undefined} onClick={() => sortBy('vendor')} /><th>Source</th><th>Package source</th><th>Arch</th><th>Last seen</th></tr>
-                    </thead>
-                    <tbody>
-                      {filtered.map((x, i) => (
-                        <tr key={`${x.name}-${x.source}-${x.architecture}-${i}`}>
-                          <td><div className="primary-cell"><strong>{x.name}</strong><span>{x.ecosystem || 'system'}</span></div></td>
-                          <td><code>{x.version}</code></td>
-                          <td>{x.vendor || '—'}</td>
-                          <td><Badge text={x.sources?.join(", ") || x.source || 'unknown'} /></td>
-                          <td>{x.package_source || '—'}</td>
-                          <td>{x.architecture || '—'}</td>
-                          <td>{fmt(x.last_seen)}</td>
-                        </tr>
-                      ))}
-                      {!filtered.length && <tr><td colSpan={7}><Empty text="No software matches filters" /></td></tr>}
-                    </tbody>
-                  </table>
-                </div>
-              </>
-            ) : (
-              <Changes events={history} />
-            )}
-          </section>
-        </>
-      )}
-    </>
-  );
+      {tab === 'overview' && <HostOverview asset={host.asset} payload={host.payload} />}
+      {modal && <AssetModal asset={host.asset} onClose={() => setModal(false)}
+        onSaved={() => { setModal(false); setRefresh((value) => value + 1); }} />}
+    </>}
+  </>;
 }

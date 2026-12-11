@@ -8,6 +8,7 @@ import { getToken, setToken as persistToken, clearToken } from './api/client';
 
 import { Dashboard } from './pages/Dashboard';
 import { Assets } from './pages/Assets';
+import { Projects } from './pages/Projects';
 import { Credentials } from './pages/Credentials';
 import { Scans } from './pages/Scans';
 import { Inventory } from './pages/Inventory';
@@ -27,6 +28,7 @@ function Shell({ onLogout }: { onLogout: () => void }) {
             <Route path="/dashboard" element={<Dashboard />} />
             <Route path="/assets" element={<Assets />} />
             <Route path="/assets/:id" element={<Assets />} />
+            <Route path="/projects" element={<Projects />} />
             <Route path="/credentials" element={<Credentials />} />
             <Route path="/scans" element={<Scans />} />
             <Route path="/inventory" element={<Inventory />} />

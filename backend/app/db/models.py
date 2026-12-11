@@ -23,6 +23,11 @@ class Credential(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
+class Project(Base):
+    __tablename__ = "projects"
+    name: Mapped[str] = mapped_column(String(100), primary_key=True)
+
+
 class Asset(Base):
     __tablename__ = "assets"
     id: Mapped[int] = mapped_column(primary_key=True)

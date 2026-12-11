@@ -67,3 +67,56 @@ def test_scan_failure_categories():
     assert classify_error(OSError("No route to host")) == "UNREACHABLE"
     assert classify_error(RuntimeError("WSMan: Access is denied")) == "AUTH_FAILED"
     assert classify_error(ValueError("System collector returned invalid data")) == "FAILED"
+
+
+def test_windows_components_are_separate_from_versioned_software():
+    from app.domain.inventory import RawInventory, SoftwareItem
+    from app.normalization.normalizer import normalize
+
+    inventory = RawInventory()
+    inventory.features = [{"name": "AD-Domain-Services", "state": "Installed"}]
+    inventory.software = [
+        SoftwareItem("Active Directory Domain Services", "unknown", source="windows_feature"),
+        SoftwareItem("OpenSSH.Client", "0.0.1.0", source="windows_capability"),
+        SoftwareItem("InputApp", "1000.17763.6054.0", source="appx"),
+        SoftwareItem("Microsoft.WindowsTerminal", "1.20", source="appx"),
+        SoftwareItem("OpenSSH for Windows", "9.5.5.4", source="service"),
+    ]
+    payload = normalize(inventory)
+    assert [row["name"] for row in payload["software"]] == ["Microsoft.WindowsTerminal", "OpenSSH for Windows"]
+    assert payload["features"] == inventory.features
+    legacy = [
+        {"name": item.name, "version": item.version, "source": item.source, "ecosystem": "windows"}
+        for item in inventory.software
+    ]
+    assert [item["name"] for item in consolidate_software(legacy)] == ["Microsoft.WindowsTerminal", "OpenSSH for Windows"]
+
+
+@pytest.mark.asyncio
+async def test_network_interfaces_in_host_inventory():
+    from app.collectors.linux.system import LinuxSystemCollector
+    from app.collectors.windows.system import WindowsSystemCollector
+    from app.domain.inventory import RawInventory
+    from app.normalization.normalizer import normalize
+
+    class Connection:
+        def __init__(self, response):
+            self.response = response
+
+        async def run(self, command):
+            return self.response
+
+    linux = RawInventory()
+    await LinuxSystemCollector().collect(Connection(
+        '__HOST__\nhost\n__NETWORK__\n'
+        '[{"ifname":"lo","flags":["LOOPBACK"]},{"ifname":"eth0","address":"00:00:5e:00:53:01",'
+        '"addr_info":[{"local":"192.0.2.1","prefixlen":24},{"local":"2001:db8::1","prefixlen":64}]}]'
+    ), linux)
+    assert normalize(linux)["network"]["interfaces"] == [{
+        "name": "eth0", "mac": "00:00:5e:00:53:01", "addresses": ["192.0.2.1/24", "2001:db8::1/64"],
+    }]
+    windows = RawInventory()
+    await WindowsSystemCollector().collect(Connection(
+        '{"Hostname":"host","Interfaces":[{"name":"Ethernet","mac":"00-00-5E-00-53-01","addresses":["192.0.2.2/24"]}]}'
+    ), windows)
+    assert normalize(windows)["network"]["interfaces"][0]["addresses"] == ["192.0.2.2/24"]

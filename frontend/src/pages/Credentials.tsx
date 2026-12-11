@@ -15,7 +15,18 @@ export function Credentials() {
   const [reload, bump] = useReload();
 
   const load = () => { api<{ items: Credential[] }>('/credentials?limit=500').then((x) => setRows(x.items)).catch((e) => setErr(e.message)); };
-+ useEffect(() => { load(); }, [reload]);
+  useEffect(() => { load(); }, [reload]);
+
+  async function remove(credential: Credential) {
+    if (!confirm(`Delete credential "${credential.name}"? It will be unassigned from its assets. Saved tasks using it will need a replacement.`)) return;
+    setErr('');
+    try {
+      await api(`/credentials/${credential.id}?detach=true`, { method: 'DELETE' });
+      bump();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Delete failed');
+    }
+  }
 
   return (
     <>
@@ -47,12 +58,7 @@ export function Credentials() {
                   <td>
                     <div className="row-actions">
                       <button onClick={() => { setEdit(c); setModal(true); }}>Edit</button>
-                      <button className="danger-text" onClick={async () => {
-                        if (confirm(`Delete ${c.name}?`)) {
-                          try { await api(`/credentials/${c.id}`, { method: 'DELETE' }); bump(); }
-                          catch (e) { setErr(e instanceof Error ? e.message : 'Delete failed'); }
-                        }
-                      }}>Delete</button>
+                      <button className="danger-text" onClick={() => remove(c)}>Delete</button>
                     </div>
                   </td>
                 </tr>

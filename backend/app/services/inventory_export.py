@@ -13,6 +13,7 @@ from app.core.config import settings
 from app.db.models import Asset, InventoryFeedState, InventorySnapshot, Scan, Software
 from app.domain.inventory import CollectionStatus
 from app.services.inventory_projection import software_document
+from app.domain.software_policy import is_inventory_software
 
 Status = Literal["PRESENT", "STALE", "UNKNOWN"]
 Completeness = Literal["COMPLETE", "PARTIAL", "STALE", "UNKNOWN"]
@@ -217,6 +218,8 @@ def merge_software(asset_id: UUID, items, result: dict[UUID, SoftwareExport]) ->
         if not name or item.get("observation_status") == "REMOVED":
             continue
         source = value(item.get("source"))
+        if not is_inventory_software(name, source or ""):
+            continue
         arch = value(item.get("architecture"))
         identity = json.dumps([name.strip().casefold(), source, arch, item.get("ecosystem") or "system"])
         software_id = uuid5(asset_id, identity)

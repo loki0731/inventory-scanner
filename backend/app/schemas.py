@@ -32,6 +32,10 @@ class ScanStatus(str, Enum):
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 
 
+class ProjectCreate(BaseModel):
+    name: Label
+
+
 class WeeklySchedule(BaseModel):
     weekday: int = Field(ge=0, le=6)
     time: str = Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
