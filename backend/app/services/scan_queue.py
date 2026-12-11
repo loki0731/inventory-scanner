@@ -40,6 +40,20 @@ def _try_asset_lock(asset_id: int):
     return select(func.pg_try_advisory_xact_lock(_ASSET_LOCK_NAMESPACE, asset_id))
 
 
+async def enqueue_scan(db: AsyncSession, asset_id: int) -> int:
+    scan_id = await db.scalar(
+        insert(Scan).values(asset_id=asset_id, status="QUEUED")
+        .on_conflict_do_nothing(
+            index_elements=[Scan.asset_id], index_where=ACTIVE_SCAN_PREDICATE,
+        )
+        .returning(Scan.id)
+    )
+    if scan_id is None:
+        raise ActiveScanError(f"Asset {asset_id} already has an active scan")
+    await audit(db, "scan.created", "scan", scan_id)
+    return scan_id
+
+
 async def create_scan(asset_id: int) -> int:
     async with SessionLocal.begin() as db:
         asset = await db.scalar(
@@ -48,18 +62,7 @@ async def create_scan(asset_id: int) -> int:
         )
         if asset is None:
             raise AssetNotFoundError(f"Asset {asset_id} not found")
-
-        scan_id = await db.scalar(
-            insert(Scan).values(asset_id=asset_id, status="QUEUED")
-            .on_conflict_do_nothing(
-                index_elements=[Scan.asset_id], index_where=ACTIVE_SCAN_PREDICATE,
-            )
-            .returning(Scan.id)
-        )
-        if scan_id is None:
-            raise ActiveScanError(f"Asset {asset_id} already has an active scan")
-        await audit(db, "scan.created", "scan", scan_id)
-        return scan_id
+        return await enqueue_scan(db, asset_id)
 
 
 async def cancel_scan(scan_id: int) -> tuple[Scan | None, bool]:

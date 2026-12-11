@@ -46,6 +46,7 @@ from app.collectors.windows.services import WindowsServicesCollector      # 6
 from app.collectors.windows.features import WindowsFeaturesCollector      # 7
 from app.collectors.windows.updates import WindowsUpdateCollector
 
+from app.services.software_aggregation import consolidate_software
 from app.normalization.normalizer import normalize, diff_inventory, fingerprint
 from app.services.inventory_projection import software_document
 from app.services.errors import classify_error
@@ -158,7 +159,14 @@ async def save_inventory(db: AsyncSession, scan: Scan, asset: Asset, payload: di
         .order_by(InventorySnapshot.id.desc())
         .limit(1)
     )
-    payload.setdefault("asset", {})["asset_id"] = asset.id
+    identity = payload.setdefault("asset", {})
+    identity["asset_id"] = asset.id
+    hostname = identity.get("hostname")
+    fqdn = (identity.get("fqdn") or hostname or "").rstrip(".")
+    if hostname:
+        asset.hostname = hostname[:255]
+    if "." in fqdn:
+        asset.fqdn = fqdn[:255]
     observed = payload["software"]
     active = await _upsert_current_inventory(db, asset.id, observed, payload.get("coverage", {}))
     # Keep the existing export usable during partial scans. It includes the
@@ -171,7 +179,13 @@ async def save_inventory(db: AsyncSession, scan: Scan, asset: Asset, payload: di
         for row in active
         for item in [jsonable_encoder(software_document(row))]
     ]
-    for event in diff_inventory(previous.payload if previous else None, payload):
+    baseline = (
+        {**previous.payload, "software": consolidate_software(previous.payload.get("software", []))}
+        if previous else None
+    )
+    consolidated = consolidate_software(payload["software"])
+    scan.software_count = sum(row.get("observation_status") != "STALE" for row in consolidated)
+    for event in diff_inventory(baseline, {**payload, "software": consolidated}):
         db.add(InventoryEvent(asset_id=asset.id, scan_id=scan.id, **event))
 
     fp = fingerprint(payload)

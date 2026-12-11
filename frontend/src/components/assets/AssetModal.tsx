@@ -2,6 +2,7 @@ import { FormEvent, useEffect, useState } from 'react';
 import { api } from '../../api/client';
 import { Asset, Credential } from '../../types';
 import { Modal } from '../common/Modal';
+import { parseLabels, weekdays } from '../../utils/format';
 import { Field } from '../common/Field';
 
 type FormState = {
@@ -11,7 +12,12 @@ type FormState = {
   platform: 'linux' | 'windows';
   credential_id: string;
   enabled: boolean;
-  scan_interval: number | string;
+  scheduled: boolean;
+  weekday: number;
+  time: string;
+  timezone: string;
+  projects: string;
+  tags: string;
   description: string;
 };
 
@@ -26,10 +32,16 @@ export function AssetModal({ asset, onClose, onSaved }: { asset: Asset | null; o
           platform: asset.platform,
           credential_id: asset.credential_id ? String(asset.credential_id) : '',
           enabled: asset.enabled,
-          scan_interval: asset.scan_interval,
+          scheduled: Boolean(asset.schedule),
+          weekday: asset.schedule?.weekday ?? 0,
+          time: asset.schedule?.time ?? '09:00',
+          timezone: asset.schedule?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+          projects: asset.projects.join(', '),
+          tags: asset.tags.join(', '),
           description: asset.description || '',
         }
-      : { hostname: '', fqdn: '', ip_address: '', platform: 'linux', credential_id: '', enabled: true, scan_interval: 86400, description: '' }
+      : { hostname: '', fqdn: '', ip_address: '', platform: 'linux', credential_id: '', enabled: true, scheduled: false, weekday: 0, time: '09:00',
+          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, projects: '', tags: '', description: '' }
   );
   const [err, setErr] = useState('');
 
@@ -40,10 +52,15 @@ export function AssetModal({ asset, onClose, onSaved }: { asset: Asset | null; o
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     try {
+      const { scheduled, weekday, time, timezone, ...fields } = form;
       const payload = {
-        ...form,
+        ...fields,
+        hostname: form.hostname.trim() || form.ip_address.trim(),
+        fqdn: form.fqdn.trim() || null,
         credential_id: form.credential_id ? Number(form.credential_id) : null,
-        scan_interval: Number(form.scan_interval),
+        schedule: scheduled ? { weekday, time, timezone } : null,
+        projects: parseLabels(form.projects),
+        tags: parseLabels(form.tags),
       };
       if (asset) await api(`/assets/${asset.id}`, { method: 'PUT', body: JSON.stringify(payload) });
       else await api('/assets', { method: 'POST', body: JSON.stringify(payload) });
@@ -57,7 +74,7 @@ export function AssetModal({ asset, onClose, onSaved }: { asset: Asset | null; o
     <Modal title={asset ? 'Edit asset' : 'Add asset'} onClose={onClose}>
       <form onSubmit={submit} className="form-grid">
         <Field label="Hostname">
-          <input required value={form.hostname} onChange={(e) => setForm({ ...form, hostname: e.target.value })} />
+          <input placeholder="Detected during scan" value={form.hostname} onChange={(e) => setForm({ ...form, hostname: e.target.value })} />
         </Field>
         <Field label="IP address">
           <input required value={form.ip_address} onChange={(e) => setForm({ ...form, ip_address: e.target.value })} />
@@ -77,8 +94,30 @@ export function AssetModal({ asset, onClose, onSaved }: { asset: Asset | null; o
             {creds.map((c) => <option key={c.id} value={c.id}>{c.name} · {c.type}</option>)}
           </select>
         </Field>
-        <Field label="Scan interval (seconds)">
-          <input type="number" min="60" value={form.scan_interval} onChange={(e) => setForm({ ...form, scan_interval: e.target.value })} />
+        <Field label="Scan mode">
+          <select value={form.scheduled ? 'weekly' : 'manual'} onChange={(e) => setForm({ ...form, scheduled: e.target.value === 'weekly' })}>
+            <option value="manual">Manual</option>
+            <option value="weekly">Weekly schedule</option>
+          </select>
+        </Field>
+        {form.scheduled && <>
+          <Field label="Day">
+            <select value={form.weekday} onChange={(e) => setForm({ ...form, weekday: Number(e.target.value) })}>
+              {weekdays.map((day, index) => <option key={day} value={index}>{day}</option>)}
+            </select>
+          </Field>
+          <Field label="Time">
+            <input type="time" required value={form.time} onChange={(e) => setForm({ ...form, time: e.target.value })} />
+          </Field>
+          <Field label="Time zone">
+            <input required value={form.timezone} onChange={(e) => setForm({ ...form, timezone: e.target.value })} />
+          </Field>
+        </>}
+        <Field label="Projects (comma-separated)">
+          <input value={form.projects} onChange={(e) => setForm({ ...form, projects: e.target.value })} />
+        </Field>
+        <Field label="Tags (comma-separated)">
+          <input value={form.tags} onChange={(e) => setForm({ ...form, tags: e.target.value })} />
         </Field>
         <Field label="Description" full>
           <textarea rows={3} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} />

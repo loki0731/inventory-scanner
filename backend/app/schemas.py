@@ -1,8 +1,9 @@
 from datetime import datetime
 from enum import Enum
-from typing import Generic, TypeVar
+from typing import Annotated, Generic, TypeVar
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, IPvAnyAddress
+from pydantic import BaseModel, ConfigDict, Field, IPvAnyAddress, StringConstraints, field_validator
 
 
 class Platform(str, Enum):
@@ -28,6 +29,32 @@ class ScanStatus(str, Enum):
     cancelled = "CANCELLED"
 
 
+Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+
+
+class WeeklySchedule(BaseModel):
+    weekday: int = Field(ge=0, le=6)
+    time: str = Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+    timezone: str = Field(default="UTC", max_length=100)
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise ValueError("Use an IANA time zone such as Europe/Moscow") from exc
+        return value
+
+
+class BulkScanCreate(BaseModel):
+    targets: str = Field(min_length=1, max_length=65536)
+    platform: Platform
+    credential_id: int = Field(gt=0)
+    projects: list[Label] = Field(default_factory=list, max_length=50)
+    tags: list[Label] = Field(default_factory=list, max_length=50)
+
+
 class AssetBase(BaseModel):
     hostname: str = Field(min_length=1, max_length=255)
     fqdn: str | None = Field(None, max_length=255)
@@ -37,6 +64,9 @@ class AssetBase(BaseModel):
     enabled: bool = True
     scan_interval: int = Field(86400, ge=60)
     description: str | None = None
+    schedule: WeeklySchedule | None = None
+    projects: list[Label] = Field(default_factory=list, max_length=50)
+    tags: list[Label] = Field(default_factory=list, max_length=50)
 
 
 class AssetCreate(AssetBase):
@@ -52,6 +82,9 @@ class AssetUpdate(BaseModel):
     enabled: bool | None = None
     scan_interval: int | None = Field(None, ge=60)
     description: str | None = None
+    schedule: WeeklySchedule | None = None
+    projects: list[Label] = Field(default_factory=list, max_length=50)
+    tags: list[Label] = Field(default_factory=list, max_length=50)
 
 
 class AssetOut(AssetBase):

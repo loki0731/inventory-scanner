@@ -24,6 +24,8 @@ class WindowsSystemCollector(Collector):
         "$r=Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion';"
         "$fqdn=try{[System.Net.Dns]::GetHostEntry($env:COMPUTERNAME).HostName}"
         "  catch{$env:COMPUTERNAME};"
+        "if ($fqdn -notlike '*.*' -and $c.PartOfDomain -and $c.Domain -like '*.*') {"
+        "  $fqdn = $env:COMPUTERNAME + '.' + $c.Domain};"
         "$cpu=(Get-CimInstance Win32_Processor | Select-Object -First 1);"
         "$ip=(Get-NetIPAddress -AddressFamily IPv4"
         "  | Where-Object{$_.IPAddress -notmatch '^(127|169\\.254)' -and $_.PrefixOrigin -ne 'WellKnown'}"

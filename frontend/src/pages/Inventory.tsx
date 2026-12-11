@@ -49,10 +49,10 @@ export function Inventory() {
   };
 
   const software: Software[] = payload?.software || [];
-  const sources = [...new Set(software.map((x) => x.source).filter(Boolean))] as string[];
+  const sources = [...new Set(software.flatMap((x) => x.sources || [x.source || 'unknown']))] as string[];
   const filtered = software.filter((x) =>
     [x.name, x.version, x.vendor, x.source, x.package_source].join(' ').toLowerCase().includes(search.toLowerCase())
-    && (source ? x.source === source : true)
+    && (source ? (x.sources || [x.source || 'unknown']).includes(source) : true)
   );
 
   if (sort) filtered.sort((a, b) =>
@@ -71,7 +71,7 @@ export function Inventory() {
         </div>
         {id && (
           <div className="actions">
-            <button onClick={() => navigate(`/export?asset=${id}`)}>Export JSON</button>
+            <button onClick={() => downloadExport(Number(id), 'json').catch((error) => setErr(error.message))}>Export JSON</button>
             <button onClick={() => downloadExport(Number(id), 'csv').catch((error) => setErr(error.message))}>Export CSV</button>
           </div>
         )}
@@ -124,7 +124,7 @@ export function Inventory() {
                           <td><div className="primary-cell"><strong>{x.name}</strong><span>{x.ecosystem || 'system'}</span></div></td>
                           <td><code>{x.version}</code></td>
                           <td>{x.vendor || '—'}</td>
-                          <td><Badge text={x.source || 'unknown'} /></td>
+                          <td><Badge text={x.sources?.join(", ") || x.source || 'unknown'} /></td>
                           <td>{x.package_source || '—'}</td>
                           <td>{x.architecture || '—'}</td>
                           <td>{fmt(x.last_seen)}</td>

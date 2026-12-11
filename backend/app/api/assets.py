@@ -1,5 +1,7 @@
+from ipaddress import ip_address, ip_network
+
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import require_api_token
@@ -9,10 +11,11 @@ from app.schemas import (
     AssetCreate,
     AssetOut,
     AssetUpdate,
+    BulkScanCreate,
     Page,
     ScanCreateOut,
 )
-from app.services.scan_queue import ActiveScanError, AssetNotFoundError, create_scan
+from app.services.scan_queue import ActiveScanError, AssetNotFoundError, create_scan, enqueue_scan
 
 
 router = APIRouter(
@@ -25,18 +28,24 @@ router = APIRouter(
 async def list_assets(
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
+    q: str = Query("", max_length=255),
     db: AsyncSession = Depends(get_session),
 ):
-    total = await db.scalar(
-        select(func.count()).select_from(Asset)
-    )
-
-    result = await db.execute(
-        select(Asset)
-        .order_by(Asset.id)
-        .limit(limit)
-        .offset(offset)
-    )
+    query = select(Asset)
+    if search := q.strip():
+        escaped = search.replace("/", "//").replace("%", "/%").replace("_", "/_")
+        pattern = f"%{escaped}%"
+        labels = [
+            func.json_array_elements_text(column).column_valued(joins_implicitly=True)
+            for column in (Asset.projects, Asset.tags)
+        ]
+        query = query.where(or_(
+            *(column.ilike(pattern, escape="/") for column in
+              (Asset.hostname, Asset.fqdn, Asset.ip_address, Asset.platform, Asset.description)),
+            *(select(1).where(label.ilike(pattern, escape="/")).exists() for label in labels),
+        ))
+    total = await db.scalar(select(func.count()).select_from(query.subquery()))
+    result = await db.execute(query.order_by(Asset.id).limit(limit).offset(offset))
 
     rows = result.scalars().all()
 
@@ -68,6 +77,7 @@ async def create_asset(
                 detail="Credential not found",
             )
 
+    await db.execute(text("SELECT pg_advisory_xact_lock(83721601)"))
     values = data.model_dump()
 
     values["ip_address"] = str(data.ip_address)
@@ -81,6 +91,85 @@ async def create_asset(
     await db.refresh(obj)
 
     return AssetOut.model_validate(obj)
+
+
+MAX_BULK_TARGETS = 4096
+
+
+def parse_targets(value: str) -> list[str]:
+    addresses: dict[str, None] = {}
+    tokens = value.split()
+    if not tokens:
+        raise ValueError("Enter at least one IP address or CIDR")
+    for token in tokens:
+        try:
+            if "/" in token:
+                network = ip_network(token, strict=False)
+                if network.num_addresses > MAX_BULK_TARGETS + 2:
+                    raise ValueError(f"Network exceeds {MAX_BULK_TARGETS} hosts")
+                targets = network.hosts()
+            else:
+                targets = (ip_address(token),)
+        except ValueError as exc:
+            raise ValueError(f"{token}: {exc}") from exc
+        for address in targets:
+            addresses[str(address)] = None
+            if len(addresses) > MAX_BULK_TARGETS:
+                raise ValueError(f"At most {MAX_BULK_TARGETS} distinct hosts per request")
+    return list(addresses)
+
+
+@router.post("/bulk-scan", status_code=202)
+async def bulk_scan(data: BulkScanCreate, db: AsyncSession = Depends(get_session)):
+    try:
+        targets = parse_targets(data.targets)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    credential = await db.get(Credential, data.credential_id, with_for_update={"read": True})
+    if not credential or (credential.type == "winrm_password") != (data.platform == "windows"):
+        raise HTTPException(400, "Credential must match the selected platform")
+
+    await db.execute(text("SELECT pg_advisory_xact_lock(83721601)"))
+    existing = (await db.scalars(
+        select(Asset).where(Asset.ip_address.in_(targets)).order_by(Asset.id).with_for_update()
+    )).all()
+    by_address = {asset.ip_address: asset for asset in existing}
+    if len(existing) != len(by_address):
+        raise HTTPException(409, "Multiple existing assets share an address in this request")
+
+    queued = []
+    skipped = []
+    for address in targets:
+        asset = by_address.get(address)
+        if asset is None:
+            asset = Asset(hostname=address, ip_address=address, platform=data.platform,
+                          credential_id=data.credential_id, inventory_updated_at=utcnow(),
+                          projects=list(dict.fromkeys(data.projects)), tags=list(dict.fromkeys(data.tags)))
+            db.add(asset)
+            await db.flush()
+        elif asset.platform != data.platform or asset.credential_id != data.credential_id:
+            skipped.append({"ip_address": address, "reason": "Asset has a different platform or credential"})
+            continue
+        else:
+            projects = list(dict.fromkeys([*asset.projects, *data.projects]))
+            tags = list(dict.fromkeys([*asset.tags, *data.tags]))
+            if len(projects) > 50 or len(tags) > 50:
+                skipped.append({"ip_address": address, "reason": "Asset exceeds its project or tag limit"})
+                continue
+            if projects != asset.projects or tags != asset.tags:
+                asset.projects = projects
+                asset.tags = tags
+                asset.inventory_updated_at = utcnow()
+        try:
+            scan_id = await enqueue_scan(db, asset.id)
+        except ActiveScanError:
+            skipped.append({"ip_address": address, "reason": "Asset already has an active scan"})
+        else:
+            queued.append({"asset_id": asset.id, "scan_id": scan_id, "ip_address": address})
+
+    await db.commit()
+    return {"queued": queued, "skipped": skipped}
 
 
 @router.get("/{asset_id}", response_model=AssetOut)
@@ -105,7 +194,9 @@ async def update_asset(
     data: AssetUpdate,
     db: AsyncSession = Depends(get_session),
 ):
-    obj = await db.get(Asset, asset_id)
+    if "ip_address" in data.model_fields_set:
+        await db.execute(text("SELECT pg_advisory_xact_lock(83721601)"))
+    obj = await db.get(Asset, asset_id, with_for_update=True)
 
     if not obj:
         raise HTTPException(
@@ -136,6 +227,12 @@ async def update_asset(
     ):
         values["ip_address"] = str(values["ip_address"])
 
+    for key in ("hostname", "platform", "ip_address", "enabled", "scan_interval"):
+        if key in values and values[key] is None:
+            raise HTTPException(422, f"{key} cannot be null")
+
+    if "schedule" in values and values["schedule"] != obj.schedule:
+        obj.last_scheduled_at = None
     for key, value in values.items():
         setattr(obj, key, value)
 

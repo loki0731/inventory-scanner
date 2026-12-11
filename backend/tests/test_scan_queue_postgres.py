@@ -327,3 +327,73 @@ async def test_migration_handles_legacy_duplicates(postgres):
         assert all(job.finished_at for job in jobs if job.status == "FAILED")
     await queue.recover_scans()
     assert (await read_scan(sessions, jobs[1].id)).status == "QUEUED"
+
+
+async def test_bulk_scan_reuses_targets_and_searches_project_labels(postgres):
+    from app.db.models import Credential
+    from app.schemas import BulkScanCreate
+
+    sessions, _, _ = postgres
+    async with sessions.begin() as db:
+        credential = Credential(name="bulk-test", type="winrm_password",
+                                username="test", encrypted_secret="unused")
+        db.add(credential)
+        await db.flush()
+        credential_id = credential.id
+
+    request = BulkScanCreate(
+        targets="192.0.2.0/30 192.0.2.2", platform="windows", credential_id=credential_id,
+        projects=["Проект А"], tags=["edge%server"],
+    )
+    async with sessions() as db:
+        result = await assets.bulk_scan(request, db)
+        assert [row["ip_address"] for row in result["queued"]] == ["192.0.2.1", "192.0.2.2"]
+        assert not result["skipped"]
+
+    async with sessions() as db:
+        repeated = await assets.bulk_scan(request, db)
+        assert not repeated["queued"]
+        assert len(repeated["skipped"]) == 2
+
+        for value in ("проект", "192.0.2", "edge%server"):
+            listing = await assets.list_assets(limit=1, offset=0, q=value, db=db)
+            assert listing.total == 2
+            assert len(listing.items) == 1
+        assert (await assets.list_assets(limit=100, offset=0, q="edge_server", db=db)).total == 0
+
+
+async def test_scheduled_scan_enqueues_once_and_saves_identity(postgres, monkeypatch):
+    from datetime import datetime, timezone
+
+    from app.scheduler import scheduler as scheduling
+    from app.services.scan_service import save_inventory
+
+    sessions, _, _ = postgres
+    asset_id = await add_asset(sessions)
+    slot = datetime(2026, 12, 11, 6, 30, tzinfo=timezone.utc)
+    monkeypatch.setattr(scheduling, "SessionLocal", sessions)
+    monkeypatch.setattr(scheduling, "scheduled_slot", lambda schedule, now: slot)
+    await scheduling.scheduled_scan_pass()
+    async with sessions.begin() as db:
+        assert await db.scalar(select(func.count()).select_from(Scan)) == 0
+        asset = await db.get(Asset, asset_id)
+        asset.schedule = {"weekday": 4, "time": "06:30", "timezone": "UTC"}
+
+    await asyncio.gather(scheduling.scheduled_scan_pass(), scheduling.scheduled_scan_pass())
+    async with sessions.begin() as db:
+        scan = (await db.scalars(select(Scan).where(Scan.asset_id == asset_id))).one()
+        asset = await db.get(Asset, asset_id)
+        assert asset.last_scheduled_at == slot
+        scan.status = "SUCCESS"
+        scan.finished_at = slot
+        await save_inventory(db, scan, asset, {
+            "asset": {"hostname": "WIN01", "fqdn": "win01.example.test."},
+            "software": [],
+        })
+
+    await scheduling.scheduled_scan_pass()
+    async with sessions() as db:
+        assert await db.scalar(select(func.count()).select_from(Scan)) == 1
+        output = await assets.get_asset(asset_id, db)
+        assert output.hostname == "WIN01"
+        assert output.fqdn == "win01.example.test"

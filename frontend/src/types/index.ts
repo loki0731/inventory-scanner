@@ -1,5 +1,7 @@
 export type Page = 'dashboard' | 'assets' | 'credentials' | 'scans' | 'inventory' | 'audit';
 
+export type WeeklySchedule = { weekday: number; time: string; timezone: string };
+
 export type Asset = {
   id: number;
   hostname: string;
@@ -8,7 +10,9 @@ export type Asset = {
   platform: 'linux' | 'windows';
   credential_id?: number | null;
   enabled: boolean;
-  scan_interval: number;
+  schedule: WeeklySchedule | null;
+  projects: string[];
+  tags: string[];
   description?: string | null;
   last_scan_at?: string | null;
   last_scan_attempt_at?: string | null;
@@ -46,6 +50,7 @@ export type Software = {
   version: string;
   vendor?: string | null;
   source?: string | null;
+  sources?: string[];
   package_source?: string | null;
   ecosystem?: string | null;
   architecture?: string | null;

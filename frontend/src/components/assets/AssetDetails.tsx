@@ -1,3 +1,4 @@
+import { formatSchedule } from '../../utils/format';
 import { useEffect, useState } from 'react';
 import { api } from '../../api/client';
 import { Asset, InventoryHistoryEvent } from '../../types';
@@ -39,7 +40,7 @@ export function AssetDetails({ id, onClose }: { id: number; onClose: () => void 
           <span className="eyebrow">Configuration</span>
           <p>
             Credential: {a.credential_id ? `#${a.credential_id}` : 'Unassigned'}<br />
-            Interval: {a.scan_interval}s<br />
+            Schedule: {formatSchedule(a.schedule)}<br />
             Enabled: {a.enabled ? 'yes' : 'no'}
           </p>
         </div>
