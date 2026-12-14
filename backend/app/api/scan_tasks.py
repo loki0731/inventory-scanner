@@ -6,7 +6,8 @@ from pydantic import Field, StringConstraints
 from sqlalchemy import case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.assets import parse_targets, queue_bulk_targets, validate_credentials
+from app.api.assets import queue_bulk_targets, validate_credentials
+from app.services.target_discovery import TargetDiscoveryError, TargetSelection, discover_targets, parse_targets
 from app.core.auth import require_api_token
 from app.db.database import get_session
 from app.db.models import Scan, ScanTask, ScanTaskRun, ScanTaskTarget, utcnow
@@ -52,6 +53,15 @@ def validated_targets(text: str) -> list[str]:
         raise HTTPException(422, str(exc)) from exc
 
 
+async def discover_task_targets(text: str) -> TargetSelection:
+    try:
+        return await discover_targets(text)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except TargetDiscoveryError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
 async def task_or_404(db: AsyncSession, task_id: int, *, lock: bool = False) -> ScanTask:
     task = await db.get(ScanTask, task_id, with_for_update=lock)
     if task is None:
@@ -81,7 +91,7 @@ async def task_has_active_run(db: AsyncSession, task_id: int) -> bool:
     return active is not None
 
 
-async def start_run(db: AsyncSession, task: ScanTask, targets: list[str]) -> dict:
+async def start_run(db: AsyncSession, task: ScanTask, selection: TargetSelection) -> dict:
     ids = task_credential_ids(task.configuration)
     if not ids:
         raise HTTPException(400, "Choose a replacement credential in task settings before running again")
@@ -90,16 +100,16 @@ async def start_run(db: AsyncSession, task: ScanTask, targets: list[str]) -> dic
 
     await validate_credentials(db, ids, task.configuration["platform"])
     config = BulkScanCreate.model_validate({**task.configuration, "credential_id": ids[0]})
-    result = await queue_bulk_targets(db, config, targets, task_credential=True)
+    result = await queue_bulk_targets(db, config, selection.reachable, task_credential=True)
     run = ScanTaskRun(task_id=task.id, name=task.name, configuration=task.configuration)
     db.add(run)
     await db.flush()
     queued = {item["ip_address"]: item["scan_id"] for item in result["queued"]}
-    skipped = {item["ip_address"]: item["reason"] for item in result["skipped"]}
+    skipped = {item["ip_address"]: item["reason"] for item in result["skipped"] + selection.skipped}
     db.add_all([
         ScanTaskTarget(run_id=run.id, ip_address=ip, scan_id=queued.get(ip),
                        status="QUEUED" if ip in queued else "SKIPPED", error=skipped.get(ip))
-        for ip in targets
+        for ip in selection.targets
     ])
     counts = {status: count for status, count in (("QUEUED", len(queued)), ("SKIPPED", len(skipped))) if count}
     return run_document(run, counts)
@@ -121,12 +131,18 @@ async def list_tasks(db: Annotated[AsyncSession, Depends(get_session)],
 
 @router.post("", status_code=201)
 async def create_task(data: TaskConfiguration, db: Annotated[AsyncSession, Depends(get_session)]):
-    targets = validated_targets(data.targets)
+    configuration = data.settings()
+    ids = task_credential_ids(configuration)
+    if not ids:
+        raise HTTPException(400, "Choose a credential before running the task")
+    await validate_credentials(db, ids, data.platform)
+    await db.rollback()
+    selection = await discover_task_targets(data.targets)
     await lock_catalogue(db)
-    task = ScanTask(name=data.name, configuration=data.settings())
+    task = ScanTask(name=data.name, configuration=configuration)
     db.add(task)
     await db.flush()
-    run = await start_run(db, task, targets)
+    run = await start_run(db, task, selection)
     document = {**task_document(task), "latest_run": run}
     await db.commit()
     return document
@@ -164,9 +180,20 @@ async def delete_task(task_id: int, db: Annotated[AsyncSession, Depends(get_sess
 
 @router.post("/{task_id}/runs", status_code=202)
 async def rerun_task(task_id: int, db: Annotated[AsyncSession, Depends(get_session)]):
+    task = await task_or_404(db, task_id)
+    configuration = task.configuration
+    if not task_credential_ids(configuration):
+        raise HTTPException(400, "Choose a replacement credential in task settings before running again")
+    if await task_has_active_run(db, task.id):
+        raise HTTPException(409, "This task already has an active run")
+    await db.rollback()
+    selection = await discover_task_targets(configuration["targets"])
+
     await lock_catalogue(db)
     task = await task_or_404(db, task_id, lock=True)
-    run = await start_run(db, task, validated_targets(task.configuration["targets"]))
+    if task.configuration != configuration:
+        raise HTTPException(409, "Task settings changed during discovery. Run the task again.")
+    run = await start_run(db, task, selection)
     await db.commit()
     return run
 

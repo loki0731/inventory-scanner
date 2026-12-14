@@ -65,7 +65,10 @@ export function TaskEditor({ task, onClose, onSaved }: {
         {error && <div className="alert error full" role="alert">{error}</div>}
         <div className="modal-actions full">
           <button type="button" onClick={onClose}>Cancel</button>
-          <button className="primary" disabled={pending || (!task && !credentialIds.length)}>{task ? 'Save changes' : 'Create and run'}</button>
+          <button className="primary" disabled={pending || (!task && !credentialIds.length)}>
+            {pending ? (task ? 'Saving…' : targets.includes('/') ? 'Discovering hosts…' : 'Queuing…')
+              : task ? 'Save changes' : 'Create and run'}
+          </button>
         </div>
       </form>
     </Modal>

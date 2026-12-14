@@ -329,7 +329,17 @@ async def test_migration_handles_legacy_duplicates(postgres):
     assert (await read_scan(sessions, jobs[1].id)).status == "QUEUED"
 
 
-async def test_bulk_scan_reuses_targets_and_searches_project_labels(postgres, monkeypatch):
+@pytest.fixture
+def all_discovery_targets_up(monkeypatch):
+    from app.services import target_discovery
+
+    async def nmap_fixture(addresses, ipv6):
+        return set(addresses)
+
+    monkeypatch.setattr(target_discovery, "nmap_live_addresses", nmap_fixture)
+
+
+async def test_bulk_scan_reuses_targets_and_searches_project_labels(postgres, monkeypatch, all_discovery_targets_up):
     from app.db.models import Credential
     from app.schemas import BulkScanCreate
 
@@ -432,7 +442,7 @@ async def test_scheduled_scan_enqueues_once_and_saves_identity(postgres, monkeyp
         assert [item.id for item in scheduled.items] == [asset_id]
 
 
-async def test_named_scan_task_edit_rerun_and_report(postgres, monkeypatch):
+async def test_named_scan_task_edit_rerun_and_report(postgres, monkeypatch, all_discovery_targets_up):
     from app.db.database import get_session
     from app.db.models import Credential
 
@@ -497,7 +507,7 @@ async def test_named_scan_task_edit_rerun_and_report(postgres, monkeypatch):
         assert 'attachment;' in report.headers["content-disposition"]
         assert "services: 1" in report.text
         assert "WinRM connection timed out" in report.text
-        assert "different platform" in report.text
+        assert "Asset platform is linux; scan platform is windows" in report.text
         assert "private-user" not in report.text and "private-value" not in report.text
         collected = await client.get("/api/v1/scans", params={"status_group": "collected", "limit": 1})
         assert collected.json()["total"] == 4
@@ -687,3 +697,48 @@ async def test_multiple_credentials_collect_once_per_host_and_merge(postgres, mo
         assert "Access denied" in log
         assert (await client.delete(f"/api/v1/credentials/{ids[1]}")).status_code == 204
         assert (await client.get(path)).json()["credential_ids"] == [ids[0], ids[2]]
+
+
+async def test_subnet_discovery_queues_only_live_and_explicit_targets(postgres, monkeypatch):
+    from app.db.database import get_session
+    from app.db.models import Credential
+    from app.services import target_discovery
+
+    sessions, _, _ = postgres
+    async with sessions.begin() as db:
+        cred = Credential(name="Linux inventory", username="test", encrypted_secret="unused", type="ssh_password")
+        db.add(cred)
+        db.add(Asset(hostname="192.0.2.1", ip_address="192.0.2.1", platform="windows", pending_discovery=True))
+        await db.flush()
+        credential_id = cred.id
+
+    async def override_session():
+        async with sessions() as db:
+            yield db
+
+    async def nmap_fixture(addresses, ipv6):
+        assert not ipv6
+        assert addresses == ["192.0.2.1", "192.0.2.2"]
+        return {"192.0.2.1"}
+
+    monkeypatch.setattr(target_discovery, "nmap_live_addresses", nmap_fixture)
+    monkeypatch.setitem(app.dependency_overrides, get_session, override_session)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test",
+                           headers={"Authorization": f"Bearer {settings.api_token.get_secret_value()}"}) as client:
+        created = await client.post("/api/v1/scan-tasks", json={
+            "name": "Linux subnet discovery", "targets": "192.0.2.0/30 192.0.2.9",
+            "platform": "linux", "credential_ids": [credential_id],
+        })
+        assert created.status_code == 201, created.text
+        task = created.json()
+        run = task["latest_run"]
+        assert run["counts"] == {"QUEUED": 2, "SKIPPED": 1}
+        report = await client.get(f"/api/v1/scan-tasks/{task['id']}/runs/{run['id']}/log.txt")
+        assert "192.0.2.2  |  skipped" in report.text
+        assert "No response during nmap host discovery" in report.text
+        async with sessions() as db:
+            rows = (await db.scalars(select(Asset).order_by(Asset.ip_address))).all()
+            assert [(row.ip_address, row.platform) for row in rows] == [
+                ("192.0.2.1", "linux"), ("192.0.2.9", "linux"),
+            ]
+            assert all(row.pending_discovery for row in rows)

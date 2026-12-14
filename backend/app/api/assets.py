@@ -1,4 +1,3 @@
-from ipaddress import ip_address, ip_network
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -20,6 +19,7 @@ from app.schemas import (
 )
 from app.services.audit import audit
 from app.services.catalogue_lock import lock_catalogue
+from app.services.target_discovery import TargetDiscoveryError, discover_targets, parse_targets
 from app.services.scan_queue import ActiveScanError, AssetNotFoundError, create_scan, enqueue_scan
 
 
@@ -190,40 +190,17 @@ async def create_asset(
     return AssetOut.model_validate(obj)
 
 
-MAX_BULK_TARGETS = 4096
-
-
-def parse_targets(value: str) -> list[str]:
-    addresses: dict[str, None] = {}
-    tokens = value.split()
-    if not tokens:
-        raise ValueError("Enter at least one IP address or CIDR")
-    for token in tokens:
-        try:
-            if "/" in token:
-                network = ip_network(token, strict=False)
-                if network.num_addresses > MAX_BULK_TARGETS + 2:
-                    raise ValueError(f"Network exceeds {MAX_BULK_TARGETS} hosts")
-                targets = network.hosts()
-            else:
-                targets = (ip_address(token),)
-        except ValueError as exc:
-            raise ValueError(f"{token}: {exc}") from exc
-        for address in targets:
-            addresses[str(address)] = None
-            if len(addresses) > MAX_BULK_TARGETS:
-                raise ValueError(f"At most {MAX_BULK_TARGETS} distinct hosts per request")
-    return list(addresses)
-
-
 @router.post("/bulk-scan", status_code=202)
 async def bulk_scan(data: BulkScanCreate, db: AsyncSession = Depends(get_session)):
     try:
-        targets = parse_targets(data.targets)
+        selection = await discover_targets(data.targets)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    except TargetDiscoveryError as exc:
+        raise HTTPException(503, str(exc)) from exc
 
-    result = await queue_bulk_targets(db, data, targets)
+    result = await queue_bulk_targets(db, data, selection.reachable)
+    result["skipped"].extend(selection.skipped)
     await db.commit()
     return result
 
@@ -263,25 +240,34 @@ async def queue_bulk_targets(
                           projects=list(dict.fromkeys(data.projects)), tags=list(dict.fromkeys(data.tags)))
             db.add(asset)
             await db.flush()
-        elif asset.platform != data.platform or (not task_credential and asset.credential_id != data.credential_id):
-            skipped.append({"ip_address": address, "reason": "Asset has a different platform or credential"})
-            continue
         else:
+            active = await db.scalar(select(Scan.id).where(
+                Scan.asset_id == asset.id, Scan.status.in_(("QUEUED", "RUNNING")),
+            ))
+            if active is not None:
+                skipped.append({"ip_address": address, "reason": "Asset already has an active scan"})
+                continue
+
+            if not asset.pending_discovery:
+                if asset.platform != data.platform:
+                    skipped.append({"ip_address": address, "reason": f"Asset platform is {asset.platform}; scan platform is {data.platform.value}"})
+                    continue
+                if not task_credential and asset.credential_id != data.credential_id:
+                    skipped.append({"ip_address": address, "reason": "Asset has a different credential"})
+                    continue
+
             projects = list(dict.fromkeys([*asset.projects, *data.projects]))
             tags = list(dict.fromkeys([*asset.tags, *data.tags]))
             if len(projects) > 50 or len(tags) > 50:
                 skipped.append({"ip_address": address, "reason": "Asset exceeds its project or tag limit"})
                 continue
+            if asset.pending_discovery:
+                asset.platform = data.platform
+                asset.credential_id = data.credential_id
             if projects != asset.projects or tags != asset.tags:
                 asset.projects = projects
                 asset.tags = tags
                 asset.inventory_updated_at = utcnow()
-        active = await db.scalar(select(Scan.id).where(
-            Scan.asset_id == asset.id, Scan.status.in_(("QUEUED", "RUNNING")),
-        ))
-        if active is not None:
-            skipped.append({"ip_address": address, "reason": "Asset already has an active scan"})
-            continue
         try:
             scan_id = await enqueue_scan(db, asset.id)
         except ActiveScanError:
