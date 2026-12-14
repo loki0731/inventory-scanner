@@ -2,13 +2,13 @@ from ipaddress import ip_address, ip_network
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.dialects.postgresql import insert
 
 from app.core.auth import require_api_token
 from app.db.database import get_session
-from app.db.models import Asset, Credential, Project, Scan, utcnow
+from app.db.models import Asset, Credential, Project, Scan, ScanTask, utcnow
 from app.schemas import (
     AssetCreate,
     AssetOut,
@@ -19,6 +19,7 @@ from app.schemas import (
     ScanCreateOut,
 )
 from app.services.audit import audit
+from app.services.catalogue_lock import lock_catalogue
 from app.services.scan_queue import ActiveScanError, AssetNotFoundError, create_scan, enqueue_scan
 
 
@@ -98,9 +99,61 @@ async def register_projects(db: AsyncSession, names: list[str]) -> None:
 
 @router.post("/projects", status_code=201)
 async def create_project(data: ProjectCreate, db: AsyncSession = Depends(get_session)):
+    await lock_catalogue(db)
+    if await db.get(Project, data.name) is not None:
+        raise HTTPException(409, "A project with this name already exists")
     await register_projects(db, [data.name])
     await db.commit()
     return {"name": data.name}
+
+
+async def rewrite_project_memberships(db: AsyncSession, name: str, replacement: str | None) -> None:
+    def rewrite(values: list[str]) -> list[str]:
+        return list(dict.fromkeys(
+            (replacement if value == name else value)
+            for value in values if value != name or replacement is not None
+        ))
+
+    members = func.json_array_elements_text(Asset.projects).column_valued(joins_implicitly=True)
+    assets = (await db.scalars(select(Asset).where(select(1).where(members == name).exists()))).all()
+    for asset in assets:
+        asset.projects = rewrite(asset.projects)
+        asset.inventory_updated_at = utcnow()
+
+    labels = func.json_array_elements_text(ScanTask.configuration["projects"]).column_valued(joins_implicitly=True)
+    tasks = (await db.scalars(select(ScanTask).where(select(1).where(labels == name).exists()))).all()
+    for task in tasks:
+        task.configuration = {**task.configuration, "projects": rewrite(task.configuration["projects"])}
+
+
+@router.put("/projects")
+async def rename_project(data: ProjectCreate, name: Annotated[str, Query(min_length=1, max_length=100)],
+                         db: AsyncSession = Depends(get_session)):
+    await lock_catalogue(db)
+    project = await db.get(Project, name)
+    if project is None:
+        raise HTTPException(404, "Project not found")
+    if name != data.name:
+        if await db.get(Project, data.name) is not None:
+            raise HTTPException(409, "A project with this name already exists")
+        await rewrite_project_memberships(db, name, data.name)
+        project.name = data.name
+        await audit(db, "project.renamed", "project", details={"old_name": name, "name": data.name})
+    await db.commit()
+    return {"name": data.name}
+
+
+@router.delete("/projects", status_code=204)
+async def delete_project(name: Annotated[str, Query(min_length=1, max_length=100)],
+                         db: AsyncSession = Depends(get_session)) -> None:
+    await lock_catalogue(db)
+    project = await db.get(Project, name)
+    if project is None:
+        raise HTTPException(404, "Project not found")
+    await rewrite_project_memberships(db, name, None)
+    await db.delete(project)
+    await audit(db, "project.deleted", "project", details={"name": name})
+    await db.commit()
 
 
 @router.post("", response_model=AssetOut, status_code=201)
@@ -108,6 +161,7 @@ async def create_asset(
     data: AssetCreate,
     db: AsyncSession = Depends(get_session),
 ):
+    await lock_catalogue(db)
     if data.credential_id:
         credential = await db.get(
             Credential,
@@ -120,7 +174,6 @@ async def create_asset(
                 detail="Credential not found",
             )
 
-    await db.execute(text("SELECT pg_advisory_xact_lock(83721601)"))
     values = data.model_dump()
 
     values["ip_address"] = str(data.ip_address)
@@ -175,19 +228,23 @@ async def bulk_scan(data: BulkScanCreate, db: AsyncSession = Depends(get_session
     return result
 
 
-async def validate_bulk_credential(db: AsyncSession, data: BulkScanCreate) -> None:
-    credential = await db.get(Credential, data.credential_id, with_for_update={"read": True})
-    if credential is None:
-        raise HTTPException(400, "Selected credential no longer exists. Choose a replacement.")
-    if (credential.type == "winrm_password") != (data.platform == "windows"):
-        raise HTTPException(400, "Credential must match the selected platform")
+async def validate_credentials(db: AsyncSession, ids: list[int], platform: str) -> None:
+    if not ids:
+        return
+    credentials = (await db.scalars(select(Credential).where(
+        Credential.id.in_(ids)
+    ).order_by(Credential.id).with_for_update(read=True))).all()
+    if len(credentials) != len(ids):
+        raise HTTPException(400, "A selected credential no longer exists. Choose a replacement.")
+    if any((item.type == "winrm_password") != (platform == "windows") for item in credentials):
+        raise HTTPException(400, "Credentials must match the selected platform")
 
 
 async def queue_bulk_targets(
     db: AsyncSession, data: BulkScanCreate, targets: list[str], *, task_credential: bool = False,
 ) -> dict:
-    await validate_bulk_credential(db, data)
-    await db.execute(text("SELECT pg_advisory_xact_lock(83721601)"))
+    await lock_catalogue(db)
+    await validate_credentials(db, [data.credential_id], data.platform)
     existing = (await db.scalars(
         select(Asset).where(Asset.ip_address.in_(targets)).order_by(Asset.id).with_for_update()
     )).all()
@@ -257,8 +314,8 @@ async def update_asset(
     data: AssetUpdate,
     db: AsyncSession = Depends(get_session),
 ):
-    if "ip_address" in data.model_fields_set:
-        await db.execute(text("SELECT pg_advisory_xact_lock(83721601)"))
+    if {"ip_address", "projects", "credential_id"} & data.model_fields_set:
+        await lock_catalogue(db)
     obj = await db.get(Asset, asset_id, with_for_update=True)
 
     if not obj:
@@ -313,14 +370,15 @@ async def delete_asset(
     asset_id: int,
     db: AsyncSession = Depends(get_session),
 ):
+    await lock_catalogue(db)
+    # The worker locks a scan row before updating its asset. Match that
+    # order so deleting an asset can also remove queued or running scans.
+    await db.execute(select(Scan.id).where(
+        Scan.asset_id == asset_id, Scan.status.in_(("QUEUED", "RUNNING")),
+    ).order_by(Scan.id).with_for_update())
     obj = await db.get(Asset, asset_id, with_for_update=True)
     if obj is None:
         raise HTTPException(404, "Asset not found")
-    active = await db.scalar(select(Scan.id).where(
-        Scan.asset_id == asset_id, Scan.status.in_(("QUEUED", "RUNNING")),
-    ).limit(1))
-    if active is not None:
-        raise HTTPException(409, "Cancel active scans before deleting this asset")
     await db.delete(obj)
     await audit(db, "asset.deleted", "asset", asset_id)
     await db.commit()

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from cryptography.exceptions import InvalidTag
@@ -25,6 +25,7 @@ from app.db.models import (
 )
 from app.domain.inventory import CollectionStatus, RawInventory
 from app.domain.software_policy import is_inventory_software
+from app.domain.task_credentials import task_credential_ids
 from app.connections.ssh import SSHConnection
 from app.connections.winrm import WinRMConnection
 from app.connections.base import Connection
@@ -52,6 +53,7 @@ from app.services.software_aggregation import consolidate_software
 from app.normalization.normalizer import normalize, diff_inventory, fingerprint
 from app.services.inventory_projection import software_document
 from app.services.errors import classify_error
+from app.services.inventory_merge import merge_raw_inventory
 
 logger = logging.getLogger(__name__)
 
@@ -97,9 +99,93 @@ class ScanResult:
     collectors_ok: int = 0
     collectors_failed: int = 0
     payload: dict | None = None
+    credential_attempts: list[dict] = field(default_factory=list)
+
+
+@dataclass
+class CredentialInventory:
+    status: str
+    inventory: RawInventory | None = None
+    error: str | None = None
+    collectors_ok: int = 0
+    collectors_failed: int = 0
 
 
 async def collect_scan(scan_id: int, asset_id: int, started: datetime) -> ScanResult:
+    async with SessionLocal() as db:
+        asset = await db.get(Asset, asset_id)
+        if asset is None:
+            return ScanResult("FAILED", "Asset not found")
+        task = (await db.execute(
+            select(ScanTaskTarget.ip_address, ScanTaskRun.configuration)
+            .join(ScanTaskRun).where(ScanTaskTarget.scan_id == scan_id)
+        )).one_or_none()
+        if task is None:
+            ids = task_credential_ids({"credential_id": asset.credential_id})
+        else:
+            address, configuration = task
+            if address != asset.ip_address or configuration["platform"] != asset.platform:
+                return ScanResult("FAILED", "Asset address or platform changed after the task was queued")
+            ids = task_credential_ids(configuration)
+    if not ids:
+        return ScanResult("AUTH_FAILED", "No credential assigned")
+
+    aggregate = None
+    attempts = []
+    ok = failed = 0
+    for credential_id in ids:
+        try:
+            async with asyncio.timeout(settings.scan_timeout if len(ids) > 1 else None):
+                result = await collect_with_credential(asset, credential_id, scan_id)
+        except TimeoutError:
+            result = CredentialInventory("TIMEOUT", error=f"Exceeded per-credential timeout ({settings.scan_timeout}s)")
+        raw = result.inventory
+        if raw is not None and aggregate is not None and (
+            raw.system.hostname.casefold() != aggregate.system.hostname.casefold()
+            or (raw.system.serial_number and aggregate.system.serial_number
+                and raw.system.serial_number != aggregate.system.serial_number)
+        ):
+            result = CredentialInventory("FAILED", error="Reported host identity differs from other observations for this IP")
+            raw = None
+        attempts.append({"credential_id": credential_id, "status": result.status, "error": result.error})
+        ok += result.collectors_ok
+        failed += result.collectors_failed
+        if raw is None:
+            continue
+        for item in raw.software:
+            item.evidence = {**item.evidence, "credential_id": credential_id}
+        if aggregate is None:
+            aggregate = raw
+        else:
+            merge_raw_inventory(aggregate, raw)
+
+    errors = [
+        f"Credential #{item['credential_id']}: {item['error']}"
+        for item in attempts if item["error"]
+    ]
+    error = ("; ".join(errors)[:4000] if len(ids) > 1 else attempts[0]["error"]) or None
+    if aggregate is None:
+        status = next(
+            (value for value in ("AUTH_FAILED", "FAILED", "TIMEOUT", "UNREACHABLE")
+             if any(item["status"] == value for item in attempts)),
+            "FAILED",
+        )
+        return ScanResult(status, error, ok, failed, credential_attempts=attempts)
+    if any(item["status"] not in {"SUCCESS", "PARTIAL_SUCCESS"} for item in attempts):
+        # A failed account may have exposed software that the other account
+        # cannot see. Its absence cannot confirm an uninstall.
+        for coverage in aggregate.coverage.values():
+            if coverage["status"] in {CollectionStatus.SUCCESS, CollectionStatus.EMPTY}:
+                coverage["status"] = CollectionStatus.PARTIAL
+    status = "SUCCESS" if all(item["status"] == "SUCCESS" for item in attempts) else "PARTIAL_SUCCESS"
+    payload = normalize(
+        aggregate, scan_id=scan_id, started_at=started,
+        finished_at=datetime.now(timezone.utc), status=status,
+    )
+    return ScanResult(status, error, ok, failed, payload, attempts)
+
+
+async def collect_with_credential(asset: Asset, credential_id: int, scan_id: int) -> CredentialInventory:
     connection: Connection | None = None
     raw_inventory = RawInventory()
     ok = failed = 0
@@ -107,22 +193,7 @@ async def collect_scan(scan_id: int, asset_id: int, started: datetime) -> ScanRe
 
     try:
         async with SessionLocal() as db:
-            asset = await db.get(Asset, asset_id)
-            if asset is None:
-                raise ScanFailure("FAILED", "Asset not found")
-            task = (await db.execute(
-                select(ScanTaskTarget.ip_address, ScanTaskRun.configuration)
-                .join(ScanTaskRun).where(ScanTaskTarget.scan_id == scan_id)
-            )).one_or_none()
-            credential_id = asset.credential_id
-            if task is not None:
-                address, configuration = task
-                if address != asset.ip_address or configuration["platform"] != asset.platform:
-                    raise ScanFailure("FAILED", "Asset address or platform changed after the task was queued")
-                credential_id = configuration["credential_id"]
-            if credential_id is None:
-                raise ScanFailure("AUTH_FAILED", "No credential assigned")
-            credential = await db.get(Credential, credential_id)
+            credential = await db.get(Credential, credential_id, with_for_update={"key_share": True, "read": True})
             if credential is None:
                 raise ScanFailure("AUTH_FAILED", "Credential not found")
             try:
@@ -131,7 +202,7 @@ async def collect_scan(scan_id: int, asset_id: int, started: datetime) -> ScanRe
                 raise ScanFailure(
                     "FAILED", "Saved credential could not be decrypted. Check the scanner encryption key or re-enter the credential."
                 ) from exc
-            credential.last_used_at = started
+            credential.last_used_at = datetime.now(timezone.utc)
             await db.commit()
 
         if asset.platform == "linux":
@@ -151,11 +222,6 @@ async def collect_scan(scan_id: int, asset_id: int, started: datetime) -> ScanRe
         if not raw_inventory.system.hostname:
             raise ScanFailure("FAILED", "System collector returned no hostname")
 
-        status = "PARTIAL_SUCCESS" if failed else "SUCCESS"
-        payload = normalize(
-            raw_inventory, scan_id=scan_id, started_at=started,
-            finished_at=datetime.now(timezone.utc), status=status,
-        )
         error = None
         if failed:
             collectors = ", ".join(
@@ -163,13 +229,14 @@ async def collect_scan(scan_id: int, asset_id: int, started: datetime) -> ScanRe
                 for entry in raw_inventory.collector_errors
             )
             error = f"{failed} collector(s) failed: {collectors}"
-        return ScanResult(status, error, ok, failed, payload)
+        return CredentialInventory("PARTIAL_SUCCESS" if failed else "SUCCESS", raw_inventory, error, ok, failed)
     except ScanFailure as exc:
-        return ScanResult(exc.status, exc.message[:4000], ok, failed)
+        return CredentialInventory(exc.status, error=exc.message[:4000], collectors_ok=ok, collectors_failed=failed)
     except Exception as exc:
         logger.error("Scan %s error: %s", scan_id, exc, exc_info=True)
         message = str(exc).strip() or type(exc).__name__
-        return ScanResult(classify_error(exc), f"{stage}: {message}"[:4000], ok, failed)
+        return CredentialInventory(classify_error(exc), error=f"{stage}: {message}"[:4000],
+                                   collectors_ok=ok, collectors_failed=failed)
     finally:
         if connection:
             try:

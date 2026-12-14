@@ -10,7 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.core.config import settings
 from app.db.database import SessionLocal, scan_lock_engine
-from app.db.models import ACTIVE_SCAN_PREDICATE, QUEUED_SCAN_PREDICATE, Asset, Scan
+from app.db.models import ACTIVE_SCAN_PREDICATE, QUEUED_SCAN_PREDICATE, Asset, Scan, ScanTaskRun, ScanTaskTarget
+from app.services.catalogue_lock import lock_catalogue
+from app.domain.task_credentials import task_credential_ids
 from app.services.audit import audit
 from app.services.scan_service import ScanResult, collect_scan, save_inventory, save_unavailable_inventory
 from app.services.task_results import save_task_target
@@ -57,6 +59,7 @@ async def enqueue_scan(db: AsyncSession, asset_id: int) -> int:
 
 async def create_scan(asset_id: int) -> int:
     async with SessionLocal.begin() as db:
+        await lock_catalogue(db)
         asset = await db.scalar(
             select(Asset.id).where(Asset.id == asset_id)
             .with_for_update(read=True, key_share=True)
@@ -172,7 +175,7 @@ async def _finish_scan(
         elif publish_unavailable and not asset.pending_discovery and result.status in {"AUTH_FAILED", "UNREACHABLE", "TIMEOUT", "FAILED"}:
             await save_unavailable_inventory(db, scan, asset)
 
-        await save_task_target(db, scan, result.payload)
+        await save_task_target(db, scan, result.payload, result.credential_attempts)
 
         # The accepted cancellation was already recorded by the API.
         if result.status != "CANCELLED":
@@ -191,7 +194,13 @@ async def _finish_scan(
 async def _run_claim(
     scan: Scan, lock_connection: AsyncConnection, stopping: asyncio.Event,
 ) -> ScanResult | None:
-    deadline = asyncio.get_running_loop().time() + settings.scan_timeout
+    configuration = await lock_connection.scalar(
+        select(ScanTaskRun.configuration).join(ScanTaskTarget).where(ScanTaskTarget.scan_id == scan.id)
+    )
+    count = len(task_credential_ids(configuration or {}))
+    # Each credential gets its own scan budget. Allow time for transport cleanup.
+    budget = settings.scan_timeout * (count + 1 if count > 1 else 1)
+    deadline = asyncio.get_running_loop().time() + budget
     work = asyncio.create_task(
         collect_scan(scan.id, scan.asset_id, scan.started_at), name=f"scan-{scan.id}",
     )
@@ -208,10 +217,14 @@ async def _run_claim(
                 return ScanResult("CANCELLED", "Cancelled by user")
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
-                return ScanResult("TIMEOUT", f"Exceeded SCAN_TIMEOUT ({settings.scan_timeout}s)")
+                return ScanResult("TIMEOUT", f"Exceeded scan time budget ({budget}s)")
             done, _ = await asyncio.wait({work}, timeout=min(remaining, _POLL_INTERVAL))
             if done and asyncio.get_running_loop().time() < deadline:
-                return work.result()
+                try:
+                    return work.result()
+                except Exception:
+                    logger.exception("Could not assemble inventory for scan %s", scan.id)
+                    return ScanResult("FAILED", "Could not assemble scan inventory")
     finally:
         if not work.done():
             work.cancel()

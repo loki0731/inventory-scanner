@@ -46,7 +46,7 @@ export function TaskList({ refresh, selectedId, onSelect, onChange }: {
   }, [offset, refresh]);
 
   async function remove(task: ScanTask) {
-    if (!confirm(`Delete task "${task.name}" and its task reports? Collected asset inventories will be kept.`)) return;
+    if (!confirm(`Delete task "${task.name}" and its task reports? Scans still in progress will be cancelled. Credentials and assets will be kept.`)) return;
     setDeleteError('');
     setDeleting(task.id);
     try {

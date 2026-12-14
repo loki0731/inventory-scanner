@@ -1,7 +1,7 @@
 import { ReactNode, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api, downloadExport } from '../api/client';
-import { Asset, InventoryHistoryEvent, InventoryPayload, Software } from '../types';
+import { Asset, InventoryHistoryEvent, InventoryPayload, Software, SoftwareObservation } from '../types';
 import { AssetModal } from '../components/assets/AssetModal';
 import { Changes } from '../components/inventory/Changes';
 import { Badge } from '../components/common/Badge';
@@ -9,7 +9,7 @@ import { Empty } from '../components/common/Empty';
 import { Loader } from '../components/common/Loader';
 import { Pagination } from '../components/common/Pagination';
 import { SortDirection, SortHeading } from '../components/common/SortHeading';
-import { fmt, formatSchedule, formatStatus, statusClass } from '../utils/format';
+import { fmt, formatSchedule, formatStatus, isCollectedScan, statusClass } from '../utils/format';
 
 type Tab = 'overview' | 'software' | 'updates' | 'components' | 'changes';
 type HostData = { asset: Asset; payload: InventoryPayload; history: InventoryHistoryEvent[] };
@@ -36,6 +36,9 @@ function HostOverview({ asset, payload }: Pick<HostData, 'asset' | 'payload'>) {
   const os = identity?.os;
   const interfaces = payload.network?.interfaces || [];
   const memory = payload.system?.ram_bytes;
+  const collectedStatus = payload.scan?.status;
+  const coverage = Object.entries(payload.coverage || {}).filter(([, info]) =>
+    info.status === 'SUCCESS' || info.status === 'PARTIAL');
   return <>
     <div className="host-grid">
       <Facts title="Host identity" rows={[
@@ -53,7 +56,7 @@ function HostOverview({ asset, payload }: Pick<HostData, 'asset' | 'payload'>) {
         ['CPU', payload.system?.cpu], ['Memory', memory != null ? `${(memory / 2 ** 30).toFixed(1)} GiB` : undefined],
         ['Serial number', identity?.serial_number],
         ['Last inventory', fmt(payload.scan?.finished_at || asset.last_scan_at)],
-        ['Last scan status', <span className={statusClass(asset.last_scan_status ?? undefined)}>{formatStatus(asset.last_scan_status)}</span>],
+        ['Last inventory status', isCollectedScan(collectedStatus) ? <span className={statusClass(collectedStatus)}>{formatStatus(collectedStatus)}</span> : undefined],
         ['Schedule', asset.enabled ? formatSchedule(asset.schedule) : 'Paused'],
       ]} />
     </div>
@@ -63,13 +66,31 @@ function HostOverview({ asset, payload }: Pick<HostData, 'asset' | 'payload'>) {
         rows={interfaces.map((item) => [item.name, <code>{item.addresses.join(' · ') || '—'}</code>, item.mac])}
         empty="No network interfaces recorded for this inventory" />
     </section>
-    {payload.coverage && Object.keys(payload.coverage).length > 0 && <section className="panel host-section">
+    {coverage.length > 0 && <section className="panel host-section">
       <div className="list-toolbar"><h3>Collection coverage</h3></div>
       <InventoryTable headers={['Source', 'Collector', 'Status']}
-        rows={Object.entries(payload.coverage).map(([source, info]) => [source, info.collector, formatStatus(info.status)])}
+        rows={coverage.map(([source, info]) => [source, info.collector, formatStatus(info.status === 'PARTIAL' ? 'PARTIAL_SUCCESS' : info.status)])}
         empty="No collection coverage" />
     </section>}
   </>;
+}
+
+function ObservationSources({ item, sources }: { item: Software; sources: string[] }) {
+  function entries(observations: SoftwareObservation[], source: string): string[] {
+    return observations.flatMap((observation) => {
+      const collector = observation.source || source;
+      if (observation.observations?.length) return entries(observation.observations, collector);
+      if (observation.evidence?.credential_id == null) return [];
+      const version = observation.raw_version || observation.version;
+      return [`${collector} · Credential #${observation.evidence.credential_id}${version ? ` · ${version}` : ''}`];
+    });
+  }
+
+  const evidence = [...new Set(entries(item.observations || [], sources[0]))];
+  return evidence.length ? <details className="software-evidence">
+    <summary><Badge text={sources.join(', ')} /></summary>
+    <ul>{evidence.map((entry) => <li key={entry}>{entry}</li>)}</ul>
+  </details> : <Badge text={sources.join(', ')} />;
 }
 
 function SoftwareTab({ software }: { software: Software[] }) {
@@ -112,7 +133,7 @@ function SoftwareTab({ software }: { software: Software[] }) {
         !item.version || ['unknown', 'installed'].includes(item.version.toLowerCase()) ? <span className="muted">Version unavailable</span> : <>
           <code>{item.version}</code>{item.version_upstream && item.version_upstream !== item.version && <small className="cell-meta">Upstream {item.version_upstream}</small>}
         </>,
-        item.vendor, <Badge text={sourcesFor(item).join(', ')} />, item.architecture, fmt(item.last_seen),
+        item.vendor, <ObservationSources item={item} sources={sourcesFor(item)} />, item.architecture, fmt(item.last_seen),
       ])}
       empty="No matching software" />
     <Pagination offset={offset} limit={PAGE} total={filtered.length} onPage={setOffset} />

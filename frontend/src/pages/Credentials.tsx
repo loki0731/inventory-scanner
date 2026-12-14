@@ -21,7 +21,7 @@ export function Credentials() {
     if (!confirm(`Delete credential "${credential.name}"? It will be unassigned from its assets. Saved tasks using it will need a replacement.`)) return;
     setErr('');
     try {
-      await api(`/credentials/${credential.id}?detach=true`, { method: 'DELETE' });
+      await api(`/credentials/${credential.id}`, { method: 'DELETE' });
       bump();
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Delete failed');

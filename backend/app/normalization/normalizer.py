@@ -107,10 +107,17 @@ def normalize(
         observations = current.setdefault("observations", [])
         if observation not in observations:
             observations.append(observation)
+        if current["version"] in {"unknown", "installed"} and version not in {"unknown", "installed"}:
+            current.update({key: value for key, value in obj.items() if key != "observations" and value is not None})
+        for key in ("vendor", "package_source", "purl"):
+            if not current.get(key):
+                current[key] = obj.get(key)
 
     for item in unique.values():
         item["observations"].sort(key=lambda value: json.dumps(value, sort_keys=True))
-        item["multiple_versions"] = len({obs["version"] for obs in item["observations"]}) > 1
+        item["multiple_versions"] = len({
+            obs["version"] for obs in item["observations"] if obs["version"] not in {"unknown", "installed"}
+        }) > 1
         if item["multiple_versions"]:
             item["purl"] = None
 

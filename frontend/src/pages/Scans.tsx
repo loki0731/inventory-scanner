@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
-import { api } from '../api/client';
+import { api, downloadScanLog } from '../api/client';
 import { Asset, Scan } from '../types';
 import { useReload } from '../hooks/useReload';
-import { fmt, duration, formatSchedule, formatStatus, statusClass } from '../utils/format';
+import { collectedScanStatuses, fmt, duration, formatSchedule, formatStatus, isCollectedScan, statusClass } from '../utils/format';
 import { Empty } from '../components/common/Empty';
 import { Modal } from '../components/common/Modal';
 import { Pagination } from '../components/common/Pagination';
@@ -10,12 +10,12 @@ import { TaskEditor } from '../components/scans/TaskEditor';
 import { TaskList } from '../components/scans/TaskList';
 import { TargetModal } from '../components/scans/TargetModal';
 
-const STATUSES = ['QUEUED', 'RUNNING', 'SUCCESS', 'PARTIAL_SUCCESS', 'AUTH_FAILED', 'UNREACHABLE', 'TIMEOUT', 'FAILED', 'CANCELLED'];
 const LIMIT = 25;
 
 export function Scans() {
   const [tab, setTab] = useState<'tasks' | 'runs' | 'schedules'>('tasks');
   const [rows, setRows] = useState<Scan[]>([]);
+  const [running, setRunning] = useState<Scan[]>([]);
   const [schedules, setSchedules] = useState<Asset[]>([]);
   const [status, setStatus] = useState('');
   const [offset, setOffset] = useState(0);
@@ -35,14 +35,21 @@ export function Scans() {
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const params = new URLSearchParams({ limit: String(LIMIT), offset: String(offset) });
-    if (status && tab === 'runs') params.set('status', status);
+    if (tab === 'runs') {
+      params.set('status_group', 'collected');
+      if (status) params.set('status', status);
+    }
     if (tab === 'schedules') params.set('scheduled', 'true');
     const load = async () => {
       try {
         if (tab === 'runs') {
-          const result = await api<{ items: Scan[]; total: number }>(`/scans?${params}`);
+          const [result, active] = await Promise.all([
+            api<{ items: Scan[]; total: number }>(`/scans?${params}`),
+            api<{ items: Scan[] }>('/scans?status_group=active&limit=25'),
+          ]);
           if (disposed) return;
-          setRows(result.items);
+          setRows(result.items.filter((scan) => isCollectedScan(scan.status)));
+          setRunning(active.items);
           setTotal(result.total);
         } else {
           const result = await api<{ items: Asset[]; total: number }>(`/assets?${params}`);
@@ -81,9 +88,10 @@ export function Scans() {
     setCancelPending((previous) => [...previous, scanId]);
     try {
       const updated = await api<Scan>(`/scans/${scanId}/cancel`, { method: 'POST' });
-      setRows((current) => current.map((row) => row.id === scanId
-        ? { ...row, status: updated.status, cancel_requested_at: updated.cancel_requested_at }
-        : row));
+      setRunning((current) => current.flatMap((row) =>
+        row.id !== scanId ? [row] : updated.status === 'RUNNING'
+          ? [{ ...row, cancel_requested_at: updated.cancel_requested_at }] : [],
+      ));
       bump();
     } catch (error) {
       setErr((error as Error).message);
@@ -125,16 +133,25 @@ export function Scans() {
             <button aria-pressed={tab === 'runs'} onClick={() => switchTab('runs')}>Individual runs</button>
             <button aria-pressed={tab === 'schedules'} onClick={() => switchTab('schedules')}>Schedules</button>
           </div>
+          {tab === 'runs' && <button onClick={() => downloadScanLog().catch((e) => setErr(e.message))}>Download scan log</button>}
           {tab === 'runs' && <select aria-label="Filter by status" value={status} onChange={(e) => { setStatus(e.target.value); setOffset(0); }}>
-            <option value="">All statuses</option>
-            {STATUSES.map((value) => <option key={value} value={value}>{formatStatus(value)}</option>)}
+            <option value="">All collected results</option>
+            {collectedScanStatuses.map((value) => <option key={value} value={value}>{formatStatus(value)}</option>)}
           </select>}
         </div>
         {tab === 'tasks' ? <TaskList key={taskListKey} refresh={reload} selectedId={selectedTask} onSelect={setSelectedTask} onChange={bump} /> : <>
+        {tab === 'runs' && running.length > 0 && <details className="active-scans">
+          <summary>Active scans ({running.length})</summary>
+          {running.map((scan) => <div key={scan.id}>
+            <span>#{scan.id} · {scan.target_hostname || scan.target_ip || `Asset #${scan.asset_id}`}</span>
+            <button disabled={Boolean(scan.cancel_requested_at) || cancelPending.includes(scan.id)}
+              onClick={() => cancel(scan.id)}>Cancel</button>
+          </div>)}
+        </details>}
         <div className="table-wrap workspace-table">
           {tab === 'runs' ? (
             <table className="compact-table">
-              <thead><tr><th>Run</th><th>Target</th><th>Status</th><th>Started</th><th>Duration</th><th>Software</th><th aria-label="Actions" /></tr></thead>
+              <thead><tr><th>Run</th><th>Target</th><th>Status</th><th>Started</th><th>Duration</th><th>Software</th></tr></thead>
               <tbody>
                 {rows.map((run) => (
                   <tr key={run.id}>
@@ -142,15 +159,11 @@ export function Scans() {
                     <td>{run.target_hostname || run.target_ip || `Asset #${run.asset_id}`}
                       {run.target_hostname && run.target_ip !== run.target_hostname && <small className="cell-meta">{run.target_ip}</small>}
                     </td>
-                    <td><span className={statusClass(run.status)}>{run.cancel_requested_at && run.status === 'RUNNING' ? 'Cancelling' : formatStatus(run.status)}</span></td>
+                    <td><span className={statusClass(run.status)}>{formatStatus(run.status)}</span></td>
                     <td>{fmt(run.started_at)}</td><td>{duration(run)}</td><td>{run.software_count}</td>
-                    <td><div className="compact-actions">
-                      {['QUEUED', 'RUNNING'].includes(run.status) && <button className="quiet-action" disabled={Boolean(run.cancel_requested_at) || cancelPending.includes(run.id)} onClick={() => cancel(run.id)}>Cancel</button>}
-                      {run.error && <button className="quiet-action" onClick={() => setDetails(run.id)}>Details</button>}
-                    </div></td>
                   </tr>
                 ))}
-                {!rows.length && <tr><td colSpan={7}><Empty text="No matching runs" /></td></tr>}
+                {!rows.length && <tr><td colSpan={6}><Empty text="No collected runs" /></td></tr>}
               </tbody>
             </table>
           ) : (
@@ -190,7 +203,7 @@ export function Scans() {
           <dl><dt>Started</dt><dd>{fmt(selectedRun.started_at)}</dd>
             <dt>Finished</dt><dd>{fmt(selectedRun.finished_at)}</dd>
             <dt>Collectors succeeded</dt><dd>{selectedRun.collectors_ok}/{selectedRun.collectors_ok + selectedRun.collectors_failed}</dd></dl>
-          {selectedRun.error && <p className="task-error">{selectedRun.error}</p>}
+
         </div>
       </Modal>}
     </>

@@ -4,6 +4,7 @@ import { Asset } from '../../types';
 import { Field } from '../common/Field';
 import { Modal } from '../common/Modal';
 import { weekdays } from '../../utils/format';
+import { CredentialPicker } from './CredentialPicker';
 
 export function TargetModal({ mode, asset, onClose, onSaved }: {
   mode: 'run' | 'schedule';
@@ -15,6 +16,7 @@ export function TargetModal({ mode, asset, onClose, onSaved }: {
   const [results, setResults] = useState<Asset[]>([]);
   const [total, setTotal] = useState(0);
   const [selected, setSelected] = useState(asset);
+  const [credentialIds, setCredentialIds] = useState<number[]>(asset?.credential_id ? [asset.credential_id] : []);
   const [weekday, setWeekday] = useState(asset?.schedule?.weekday ?? 0);
   const [time, setTime] = useState(asset?.schedule?.time ?? '09:00');
   const [timezone, setTimezone] = useState(asset?.schedule?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone);
@@ -41,16 +43,12 @@ export function TargetModal({ mode, asset, onClose, onSaved }: {
     setPending(true);
     try {
       if (mode === 'run') {
-        if (!selected.credential_id) {
-          setError('Assign a credential to this asset or use New scan task.');
-          return;
-        }
         const task = await api<{ id: number }>('/scan-tasks', {
           method: 'POST',
           body: JSON.stringify({
             name: `Inventory · ${selected.hostname}`.slice(0, 160),
             targets: selected.ip_address, platform: selected.platform,
-            credential_id: selected.credential_id,
+            credential_ids: credentialIds,
           }),
         });
         onSaved(task.id);
@@ -79,6 +77,7 @@ export function TargetModal({ mode, asset, onClose, onSaved }: {
             <select required value={selected?.id ?? ''} onChange={(e) => {
               const next = results.find((item) => item.id === Number(e.target.value));
               setSelected(next);
+              setCredentialIds(next?.credential_id ? [next.credential_id] : []);
               if (next && mode === 'schedule') {
                 setWeekday(next.schedule?.weekday ?? 0);
                 setTime(next.schedule?.time ?? '09:00');
@@ -94,6 +93,8 @@ export function TargetModal({ mode, asset, onClose, onSaved }: {
             {total > results.length && <small className="muted">Showing the first {results.length} results. Refine the search to find other assets.</small>}
           </Field>
         </>}
+        {mode === 'run' && selected && <CredentialPicker platform={selected.platform}
+          selected={credentialIds} onChange={setCredentialIds} />}
         {mode === 'schedule' && <>
           <Field label="Day of week">
             <select value={weekday} onChange={(e) => setWeekday(Number(e.target.value))}>
@@ -107,7 +108,7 @@ export function TargetModal({ mode, asset, onClose, onSaved }: {
         {error && <div className="alert error full" role="alert">{error}</div>}
         <div className="modal-actions full">
           <button type="button" onClick={onClose}>Cancel</button>
-          <button className="primary" disabled={!selected || pending}>{mode === 'run' ? 'Queue scan' : 'Save schedule'}</button>
+          <button className="primary" disabled={!selected || pending || (mode === 'run' && !credentialIds.length)}>{mode === 'run' ? 'Queue scan' : 'Save schedule'}</button>
         </div>
       </form>
     </Modal>

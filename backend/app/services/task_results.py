@@ -3,7 +3,9 @@ from sqlalchemy import select
 from app.db.models import Scan, ScanTaskTarget
 
 
-async def save_task_target(db, scan: Scan, payload: dict | None = None) -> None:
+async def save_task_target(
+    db, scan: Scan, payload: dict | None = None, credential_attempts: list[dict] | None = None,
+) -> None:
     target = await db.scalar(select(ScanTaskTarget).where(ScanTaskTarget.scan_id == scan.id))
     if target is None:
         return
@@ -20,6 +22,7 @@ async def save_task_target(db, scan: Scan, payload: dict | None = None) -> None:
         "software_count": scan.software_count,
         "collectors_ok": scan.collectors_ok,
         "collectors_failed": scan.collectors_failed,
+        "credential_attempts": credential_attempts or [],
         "coverage": [
             {"source": source, "collector": detail.get("collector"), "status": detail.get("status")}
             for source, detail in sorted(coverage.items())

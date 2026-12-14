@@ -499,6 +499,13 @@ async def test_named_scan_task_edit_rerun_and_report(postgres, monkeypatch):
         assert "WinRM connection timed out" in report.text
         assert "different platform" in report.text
         assert "private-user" not in report.text and "private-value" not in report.text
+        collected = await client.get("/api/v1/scans", params={"status_group": "collected", "limit": 1})
+        assert collected.json()["total"] == 4
+        assert [row["status"] for row in collected.json()["items"]] == ["SUCCESS"]
+        individual_log = await client.get("/api/v1/scans/log.txt")
+        assert individual_log.status_code == 200
+        assert "individual-scans.txt" in individual_log.headers["content-disposition"]
+        assert "WinRM connection timed out" in individual_log.text
         assert (await client.get(task_path + "/runs")).json()["total"] == 2
 
         combined = await client.get(task_path + "/log.txt")
@@ -547,38 +554,136 @@ async def test_delete_credential_asset_and_task(postgres, monkeypatch):
         async with sessions() as db:
             yield db
 
-    async def collect(scan_id, asset_id, started):
-        return queue.ScanResult("SUCCESS", payload={"asset": {"hostname": "another-host"}, "software": []})
-
-    monkeypatch.setattr(queue, "collect_scan", collect)
     monkeypatch.setitem(app.dependency_overrides, get_session, override_session)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test",
                            headers={"Authorization": f"Bearer {settings.api_token.get_secret_value()}"}) as client:
         credential_path = f"/api/v1/credentials/{credential_id}"
-        assert (await client.delete(credential_path)).status_code == 409
         created = await client.post("/api/v1/scan-tasks", json={
             "name": "Task to delete", "targets": "192.0.2.2", "platform": "windows",
-            "credential_id": credential_id,
+            "credential_id": credential_id, "projects": ["Original / East"],
         })
+        assert created.status_code == 201, created.text
         task_path = f"/api/v1/scan-tasks/{created.json()['id']}"
-        assert (await client.delete(task_path)).status_code == 409
-        blocked = await client.delete(credential_path + "?detach=true")
-        assert blocked.status_code == 409
-        assert "active scans" in blocked.json()["detail"]
 
         async with sessions() as db:
             target_id = await db.scalar(select(Asset.id).where(Asset.ip_address == "192.0.2.2"))
         asset_path = f"/api/v1/assets/{target_id}"
-        assert (await client.delete(asset_path)).status_code == 409
-        assert await queue.process_next_scan(asyncio.Event())
-        assert (await client.delete(credential_path + "?detach=true")).status_code == 204
+        projects_path = "/api/v1/assets/projects"
+        assert (await client.put(projects_path, params={"name": "Original / East"},
+                                 json={"name": "Renamed"})).status_code == 200
+        assert (await client.get(asset_path)).json()["projects"] == ["Renamed"]
+        assert (await client.get(task_path + "/runs")).json()["task"]["projects"] == ["Renamed"]
+        assert (await client.delete(projects_path, params={"name": "Renamed"})).status_code == 204
+        assert (await client.get(asset_path)).json()["projects"] == []
+        assert (await client.get(task_path + "/runs")).json()["task"]["projects"] == []
+
+        assert (await client.delete(credential_path)).status_code == 204
         assert (await client.get(f"/api/v1/assets/{assigned_id}")).json()["credential_id"] is None
+        task = (await client.get(task_path + "/runs")).json()
+        assert task["task"]["credential_id"] is None
+        assert task["items"][0]["credential_id"] is None
         rerun = await client.post(task_path + "/runs")
         assert rerun.status_code == 400
         assert "replacement" in rerun.json()["detail"]
 
         assert (await client.delete(task_path)).status_code == 204
         assert (await client.get(task_path + "/runs")).status_code == 404
-        assert (await client.get(asset_path + "/inventory")).json()["asset"]["hostname"] == "another-host"
+        assert (await client.get(asset_path)).status_code == 200
+        listing = (await client.get("/api/v1/scans", params={"asset_id": target_id})).json()
+        assert listing["items"][0]["status"] == "CANCELLED"
+
+        replacement = await client.post("/api/v1/credentials", json={
+            "name": "Still exists", "type": "winrm_password", "username": "test", "secret": "unused",
+        })
+        assert replacement.status_code == 201, replacement.text
+        replacement_id = replacement.json()["id"]
+        new_task = await client.post("/api/v1/scan-tasks", json={
+            "name": "Independent deletion", "targets": "192.0.2.2", "platform": "windows",
+            "credential_id": replacement_id, "projects": ["Keep project"],
+        })
+        new_path = f"/api/v1/scan-tasks/{new_task.json()['id']}"
         assert (await client.delete(asset_path)).status_code == 204
-        assert (await client.get(asset_path + "/inventory")).status_code == 404
+        assert (await client.get(asset_path)).status_code == 404
+        assert {"name": "Keep project", "count": 0} in (await client.get(projects_path)).json()["items"]
+        assert (await client.delete(new_path)).status_code == 204
+        assert any(row["id"] == replacement_id for row in (await client.get("/api/v1/credentials")).json()["items"])
+
+
+async def test_multiple_credentials_collect_once_per_host_and_merge(postgres, monkeypatch):
+    from app.db.database import get_session
+    from app.db.models import Credential
+    from app.domain.inventory import RawInventory, SoftwareItem
+    from app.services import scan_service
+
+    sessions, _, _ = postgres
+    async with sessions.begin() as db:
+        credentials = [
+            Credential(name=f"Inventory {i}", type="winrm_password", username="test", encrypted_secret="unused")
+            for i in range(3)
+        ]
+        db.add_all(credentials)
+        await db.flush()
+        ids = [row.id for row in credentials]
+
+    async def override_session():
+        async with sessions() as db:
+            yield db
+
+    calls = []
+
+    async def collect(asset, credential_id, scan_id):
+        calls.append((asset.ip_address, credential_id))
+        if credential_id == ids[2]:
+            return scan_service.CredentialInventory("AUTH_FAILED", error="Access denied")
+        raw = RawInventory()
+        raw.system.hostname = "host-" + asset.ip_address.split(".")[-1]
+        raw.system.platform = "windows"
+        shared = SoftwareItem("Shared tool", "unknown" if credential_id == ids[0] else "2.0",
+                              source="registry", ecosystem="windows")
+        raw.software.append(shared)
+        if credential_id == ids[1]:
+            raw.software.extend([
+                SoftwareItem("Shared tool", "2.0", source="msi", ecosystem="windows"),
+                SoftwareItem("Additional tool", "1.0", source="msi", ecosystem="windows"),
+            ])
+        return scan_service.CredentialInventory("SUCCESS", raw, collectors_ok=1)
+
+    monkeypatch.setattr(scan_service, "SessionLocal", sessions)
+    monkeypatch.setattr(scan_service, "collect_with_credential", collect)
+    monkeypatch.setitem(app.dependency_overrides, get_session, override_session)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test",
+                           headers={"Authorization": f"Bearer {settings.api_token.get_secret_value()}"}) as client:
+        response = await client.post("/api/v1/scan-tasks", json={
+            "name": "Multi-credential task", "targets": "192.0.2.1 192.0.2.2",
+            "platform": "windows", "credential_ids": [*ids, ids[0]],
+        })
+        assert response.status_code == 201, response.text
+        task = response.json()
+        assert task["credential_ids"] == ids
+        assert task["latest_run"]["counts"] == {"QUEUED": 2}
+        assert await queue.process_next_scan(asyncio.Event())
+        assert await queue.process_next_scan(asyncio.Event())
+        assert calls == [(address, key) for address in ("192.0.2.1", "192.0.2.2") for key in ids]
+
+        path = f"/api/v1/scan-tasks/{task['id']}/runs/{task['latest_run']['id']}"
+        run = (await client.get(path)).json()
+        assert run["counts"] == {"PARTIAL_SUCCESS": 2}
+        for target in run["targets_results"]:
+            assert target["result"]["software_count"] == 2
+            assert [attempt["status"] for attempt in target["result"]["credential_attempts"]] == [
+                "SUCCESS", "SUCCESS", "AUTH_FAILED",
+            ]
+            async with sessions() as db:
+                asset_id = await db.scalar(select(Asset.id).where(Asset.ip_address == target["ip_address"]))
+            inventory = (await client.get(f"/api/v1/assets/{asset_id}/inventory")).json()
+            shared = [item for item in inventory["software"] if item["name"] == "Shared tool"]
+            assert len(shared) == 1
+            assert shared[0]["version"] == "2.0"
+            assert shared[0]["sources"] == ["msi", "registry"]
+            assert {obs["evidence"]["credential_id"] for source in shared[0]["observations"]
+                    for obs in source["observations"]} == set(ids[:2])
+        log = (await client.get(path + "/log.txt")).text
+        assert f"Credential #{ids[2]}: auth failed" in log
+        assert "Access denied" in log
+        assert (await client.delete(f"/api/v1/credentials/{ids[1]}")).status_code == 204
+        assert (await client.get(path)).json()["credential_ids"] == [ids[0], ids[2]]

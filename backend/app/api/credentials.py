@@ -4,13 +4,15 @@ import logging
 from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, select
+from sqlalchemy import cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.dialects.postgresql import JSONB
 
 from app.core.auth import require_api_token
 from app.core.security import encrypt_secret
 from app.db.database import get_session
-from app.db.models import Asset, Credential, Scan, ScanTaskRun, ScanTaskTarget
+from app.db.models import Asset, Credential, ScanTask, ScanTaskRun
+from app.domain.task_credentials import task_credential_ids
 from app.schemas import (
     CredentialCreate,
     CredentialOut,
@@ -18,6 +20,7 @@ from app.schemas import (
 )
 
 from app.services.audit import audit
+from app.services.catalogue_lock import lock_catalogue
 
 logger = logging.getLogger(__name__)
 
@@ -126,32 +129,26 @@ async def update_credential(
 async def delete_credential(
     credential_id: int,
     db: AsyncSession = Depends(get_session),
-    detach: bool = False,
 ) -> None:
+    await lock_catalogue(db)
     credential = await db.get(Credential, credential_id, with_for_update=True)
     if credential is None:
         raise HTTPException(404, "Credential not found")
 
-    assigned = (await db.scalars(
-        select(Asset.id).where(Asset.credential_id == credential_id).order_by(Asset.id).with_for_update()
-    )).all()
-    if assigned and not detach:
-        raise HTTPException(409, "Credential is assigned to an asset")
+    for model in (ScanTask, ScanTaskRun):
+        records = (await db.scalars(select(model).where(
+            or_(model.configuration["credential_id"].as_integer() == credential_id,
+                cast(model.configuration["credential_ids"], JSONB).contains([credential_id]))
+        ))).all()
+        for record in records:
+            remaining = [value for value in task_credential_ids(record.configuration) if value != credential_id]
+            record.configuration = {**record.configuration, "credential_ids": remaining,
+                                    "credential_id": remaining[0] if remaining else None}
 
-    active_asset_scan = await db.scalar(
-        select(Scan.id).where(Scan.asset_id.in_(assigned), Scan.status.in_(("QUEUED", "RUNNING"))).limit(1)
-    ) if assigned else None
-    active_task_scan = await db.scalar(
-        select(ScanTaskTarget.id).join(ScanTaskRun).where(
-            ScanTaskRun.configuration["credential_id"].as_integer() == credential_id,
-            ScanTaskTarget.scan_id.is_not(None),
-            ScanTaskTarget.status.in_(("QUEUED", "RUNNING")),
-        ).limit(1)
-    )
-    if active_asset_scan is not None or active_task_scan is not None:
-        raise HTTPException(409, "Cancel active scans before deleting this credential")
-
+    assigned = await db.scalar(select(func.count()).select_from(Asset).where(
+        Asset.credential_id == credential_id
+    ))
     await db.delete(credential)
     await audit(db, "credential.deleted", "credential", credential_id,
-                details={"unassigned_assets": len(assigned)})
+                details={"unassigned_assets": assigned})
     await db.commit()

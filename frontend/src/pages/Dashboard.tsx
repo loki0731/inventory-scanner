@@ -2,14 +2,13 @@ import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
 import { Asset, Scan } from '../types';
-import { fmt, statusClass } from '../utils/format';
+import { fmt, formatStatus, isCollectedScan, statusClass } from '../utils/format';
 import { Empty } from '../components/common/Empty';
 import { Loader } from '../components/common/Loader';
 
 type DashboardData = {
   total_assets: number;
   healthy_assets: number;
-  failed_assets: number;
   never_scanned: number;
   total_software: number;
 };
@@ -25,12 +24,12 @@ export function Dashboard() {
     Promise.all([
       api<DashboardData>('/dashboard'),
       api<{ items: Asset[] }>('/assets?limit=8'),
-      api<{ items: Scan[] }>('/scans?limit=8'),
+      api<{ items: Scan[] }>('/scans?limit=8&status_group=collected'),
     ])
       .then(([d, a, s]) => {
         setData(d);
         setAssets(a.items);
-        setScans(s.items);
+        setScans(s.items.filter((scan) => isCollectedScan(scan.status)));
       })
       .catch((e) => setErr(e.message));
   }, []);
@@ -41,7 +40,6 @@ export function Dashboard() {
   const metrics: [string, number, string, string][] = [
     ['Total Assets', data.total_assets, 'Registered targets', ''],
     ['Healthy', data.healthy_assets, 'Last known scan healthy', 'good'],
-    ['Failed', data.failed_assets, 'Latest scan failed', 'bad'],
     ['Never Scanned', data.never_scanned, 'Awaiting first scan', 'warn'],
     ['Software', data.total_software, 'Active inventory items', ''],
   ];
@@ -86,7 +84,7 @@ export function Dashboard() {
                     <strong>Scan #{s.id}</strong>
                     <span>Asset #{s.asset_id} · {fmt(s.started_at)}</span>
                   </div>
-                  <span className={statusClass(s.status)}>{s.status}</span>
+                  <span className={statusClass(s.status)}>{formatStatus(s.status)}</span>
                 </div>
               ))}
             </div>
@@ -111,9 +109,9 @@ export function Dashboard() {
                     <strong>{a.hostname}</strong>
                     <span>{a.ip_address} · {a.platform}</span>
                   </div>
-                  <span className={statusClass(a.last_scan_status ?? undefined)}>
-                    {a.last_scan_status || 'NEVER SCANNED'}
-                  </span>
+                  {isCollectedScan(a.last_scan_status) && <span className={statusClass(a.last_scan_status ?? undefined)}>
+                    {formatStatus(a.last_scan_status)}
+                  </span>}
                 </button>
               ))}
             </div>

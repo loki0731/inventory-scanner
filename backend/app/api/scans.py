@@ -1,4 +1,7 @@
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,6 +25,7 @@ async def scans(
     status: str | None = None,
     asset_id: int | None = None,
     db: AsyncSession = Depends(get_session),
+    status_group: Literal["collected", "active"] | None = None,
 ):
     query = select(Scan, Asset.hostname, Asset.ip_address).join(Asset)
     count_query = select(func.count()).select_from(Scan)
@@ -29,6 +33,11 @@ async def scans(
     if status:
         query = query.where(Scan.status == status)
         count_query = count_query.where(Scan.status == status)
+
+    if status_group:
+        allowed = ("SUCCESS", "PARTIAL_SUCCESS") if status_group == "collected" else ("QUEUED", "RUNNING")
+        query = query.where(Scan.status.in_(allowed))
+        count_query = count_query.where(Scan.status.in_(allowed))
 
     if asset_id is not None:
         query = query.where(Scan.asset_id == asset_id)
@@ -56,6 +65,39 @@ async def scans(
         limit=limit,
         offset=offset,
     )
+
+
+@router.get("/log.txt")
+async def download_scan_log(db: AsyncSession = Depends(get_session)):
+    engine = db.bind
+    newest_id = await db.scalar(select(func.max(Scan.id)))
+
+    async def stream():
+        yield "Inventory Scanner | Individual scan log\n" + "=" * 60 + "\n"
+        before = (newest_id or 0) + 1
+        while before > 1:
+            async with AsyncSession(bind=engine) as session:
+                rows = (await session.execute(
+                    select(Scan, Asset.ip_address).join(Asset)
+                    .where(Scan.id < before).order_by(Scan.id.desc()).limit(250)
+                )).all()
+            if not rows:
+                break
+            for scan, ip in rows:
+                error = " ".join((scan.error or "").split())
+                yield (
+                    f"\nScan #{scan.id} | {ip} | {scan.status}\n"
+                    f"  Started: {scan.started_at or '—'}\n"
+                    f"  Finished: {scan.finished_at or '—'}\n"
+                    f"  Software: {scan.software_count}\n"
+                    + (f"  Reason: {error}\n" if error else "")
+                )
+            before = rows[-1][0].id
+
+    return StreamingResponse(stream(), media_type="text/plain", headers={
+        "Content-Disposition": 'attachment; filename="individual-scans.txt"',
+        "Cache-Control": "no-store",
+    })
 
 
 @router.get("/{scan_id}", response_model=ScanOut)

@@ -70,3 +70,8 @@ export async function downloadTaskLog(taskId: number, runId?: number) {
   const path = runId === undefined ? `/scan-tasks/${taskId}/log.txt` : `/scan-tasks/${taskId}/runs/${runId}/log.txt`;
   await saveDownload(await request(path), `scan-task-${taskId}.txt`);
 }
+
+
+export async function downloadScanLog() {
+  await saveDownload(await request('/scans/log.txt'), 'individual-scans.txt');
+}

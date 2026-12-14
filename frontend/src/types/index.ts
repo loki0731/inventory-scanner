@@ -48,6 +48,14 @@ export type Scan = {
   collectors_failed: number;
 };
 
+export type SoftwareObservation = {
+  source?: string;
+  version?: string | null;
+  raw_version?: string | null;
+  evidence?: { credential_id?: number } | null;
+  observations?: SoftwareObservation[];
+};
+
 export type Software = {
   name: string;
   version: string;
@@ -58,6 +66,7 @@ export type Software = {
   ecosystem?: string | null;
   architecture?: string | null;
   evidence?: unknown;
+  observations?: SoftwareObservation[];
   purl?: string | null;
   source_package?: string | null;
   version_upstream?: string | null;
@@ -116,7 +125,8 @@ export type ScanTaskSettings = {
   name: string;
   targets: string;
   platform: 'linux' | 'windows';
-  credential_id: number;
+  credential_id: number | null;
+  credential_ids?: number[];
   projects: string[];
   tags: string[];
 };

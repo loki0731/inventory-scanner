@@ -8,6 +8,7 @@ from sqlalchemy import select
 from app.core.config import settings
 from app.db.database import SessionLocal
 from app.db.models import Asset
+from app.services.catalogue_lock import lock_catalogue
 from app.services.scan_queue import ActiveScanError, enqueue_scan
 
 log = logging.getLogger(__name__)
@@ -33,6 +34,7 @@ async def scheduled_scan_pass():
     for asset_id in ids:
         try:
             async with SessionLocal.begin() as db:
+                await lock_catalogue(db)
                 asset = await db.get(Asset, asset_id, with_for_update={"skip_locked": True})
                 if not asset or not asset.enabled or not asset.schedule:
                     continue

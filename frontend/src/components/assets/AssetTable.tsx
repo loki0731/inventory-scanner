@@ -1,5 +1,5 @@
 import { Asset } from '../../types';
-import { fmt, formatStatus, statusClass } from '../../utils/format';
+import { fmt, formatStatus, isCollectedScan, statusClass } from '../../utils/format';
 import { Empty } from '../common/Empty';
 
 type Props = {
@@ -13,7 +13,7 @@ export function AssetTable({ rows, onEdit, onDelete, onInventory }: Props) {
   return (
     <div className="table-wrap workspace-table">
       <table className="compact-table">
-        <thead><tr><th>Asset</th><th>Projects / tags</th><th>Platform</th><th>Last scan</th><th aria-label="Actions" /></tr></thead>
+        <thead><tr><th>Asset</th><th>Projects / tags</th><th>Platform</th><th>Last inventory</th><th aria-label="Actions" /></tr></thead>
         <tbody>
           {rows.map((asset) => {
             const metadata = [...new Set([asset.ip_address, asset.fqdn].filter((value) => value && value !== asset.hostname))];
@@ -32,8 +32,8 @@ export function AssetTable({ rows, onEdit, onDelete, onInventory }: Props) {
                 </td>
                 <td>{asset.platform === 'windows' ? 'Windows' : 'Linux'}</td>
                 <td>
-                  <span className={statusClass(asset.last_scan_status ?? undefined)}>{formatStatus(asset.last_scan_status)}</span>
-                  {asset.last_scan_at && <small className="cell-meta">{fmt(asset.last_scan_at)}</small>}
+                  {isCollectedScan(asset.last_scan_status) && <span className={statusClass(asset.last_scan_status ?? undefined)}>{formatStatus(asset.last_scan_status)}</span>}
+                  <small className="cell-meta">{fmt(asset.last_scan_at)}</small>
                 </td>
                 <td>
                   <div className="compact-actions">

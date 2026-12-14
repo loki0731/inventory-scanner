@@ -1,16 +1,17 @@
 import { useEffect, useState } from 'react';
 import { api, downloadTaskLog } from '../../api/client';
 import { ScanTargetResult, ScanTask, ScanTaskRun } from '../../types';
-import { fmt, formatStatus, statusClass } from '../../utils/format';
+import { collectedScanStatuses, fmt, formatStatus, isCollectedScan, statusClass } from '../../utils/format';
 import { Empty } from '../common/Empty';
 import { Pagination } from '../common/Pagination';
 
 const PAGE_SIZE = 25;
 
 export function RunTotals({ counts }: { counts: Record<string, number> }) {
-  return <div className="asset-labels">{Object.entries(counts).map(([status, count]) => (
-    <span key={status} className={statusClass(status)}>{formatStatus(status)} · {count}</span>
-  ))}</div>;
+  const statuses = collectedScanStatuses.filter((status) => counts[status] > 0);
+  return statuses.length ? <div className="asset-labels">{statuses.map((status) => (
+    <span key={status} className={statusClass(status)}>{formatStatus(status)} · {counts[status]}</span>
+  ))}</div> : <span className="muted">—</span>;
 }
 
 export function TaskDetails({ task, onEdit, onRerun }: {
@@ -74,7 +75,7 @@ export function TaskDetails({ task, onEdit, onRerun }: {
   }
 
   const currentRun = run?.id === runId ? run : undefined;
-  const results = currentRun?.targets_results.filter((item) => !filter || item.status === filter) ?? [];
+  const results = currentRun?.targets_results.filter((item) => isCollectedScan(item.status) && (!filter || item.status === filter)) ?? [];
   const pageOffset = Math.min(offset, Math.max(0, Math.floor((results.length - 1) / PAGE_SIZE) * PAGE_SIZE));
   const active = Boolean(latest?.counts.RUNNING || latest?.counts.QUEUED);
   return (
@@ -91,6 +92,7 @@ export function TaskDetails({ task, onEdit, onRerun }: {
       <dl className="task-configuration">
         <dt>Configured targets</dt><dd><code>{task.targets}</code></dd>
         <dt>Platform</dt><dd>{task.platform === 'windows' ? 'Windows / WinRM' : 'Linux / SSH'}</dd>
+        <dt>Credentials</dt><dd>{task.credential_ids?.length ?? (task.credential_id == null ? 0 : 1)}</dd>
         <dt>Projects</dt><dd>{task.projects.join(', ') || '—'}</dd>
       </dl>
       {runId && <div className="list-toolbar">
@@ -117,25 +119,25 @@ export function TaskDetails({ task, onEdit, onRerun }: {
         <div className="list-toolbar">
           <h3>IP results</h3>
           <select aria-label="Filter IP results" value={filter} onChange={(e) => { setFilter(e.target.value); setOffset(0); }}>
-            <option value="">All statuses</option>
-            {[...new Set([...Object.keys(currentRun.counts), ...(filter ? [filter] : [])])].map((status) =>
+            <option value="">All collected results</option>
+            {collectedScanStatuses.map((status) =>
               <option key={status} value={status}>{formatStatus(status)}</option>
             )}
           </select>
         </div>
         <div className="table-wrap">
           <table className="compact-table">
-            <thead><tr><th>IP address</th><th>Status</th><th>Collected</th><th>Details</th></tr></thead>
+            <thead><tr><th>IP address</th><th>Status</th><th>Collected</th><th>Finished</th></tr></thead>
             <tbody>
               {results.slice(pageOffset, pageOffset + PAGE_SIZE).map((item) => (
                 <tr key={item.ip_address}>
                   <td><code>{item.ip_address}</code>{item.result.hostname && item.result.hostname !== item.ip_address && <small className="cell-meta">{item.result.hostname}</small>}</td>
                   <td><span className={statusClass(item.status)}>{formatStatus(item.status)}</span></td>
-                  <td>{['SUCCESS', 'PARTIAL_SUCCESS'].includes(item.status) ? `${item.result.software_count ?? 0} software items` : '—'}</td>
-                  <td className="target-diagnostic">{item.error || (item.result.finished_at ? fmt(item.result.finished_at) : '—')}</td>
+                  <td>{item.result.software_count ?? 0} software items</td>
+                  <td>{fmt(item.result.finished_at)}</td>
                 </tr>
               ))}
-              {!results.length && <tr><td colSpan={4}><Empty text="No matching IP addresses" /></td></tr>}
+              {!results.length && <tr><td colSpan={4}><Empty text="No collected results for this selection" /></td></tr>}
             </tbody>
           </table>
         </div>

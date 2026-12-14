@@ -2,7 +2,7 @@ import { formatSchedule } from '../../utils/format';
 import { useEffect, useState } from 'react';
 import { api } from '../../api/client';
 import { Asset, InventoryHistoryEvent } from '../../types';
-import { fmt, statusClass } from '../../utils/format';
+import { fmt, formatStatus, isCollectedScan, statusClass } from '../../utils/format';
 import { Modal } from '../common/Modal';
 import { Empty } from '../common/Empty';
 import { Loader } from '../common/Loader';
@@ -32,8 +32,8 @@ export function AssetDetails({ id, onClose }: { id: number; onClose: () => void 
           <p>{a.fqdn || 'No FQDN'} · {a.platform}</p>
         </div>
         <div>
-          <span className="eyebrow">Scan status</span>
-          <h3><span className={statusClass(a.last_scan_status ?? undefined)}>{a.last_scan_status || 'NEVER SCANNED'}</span></h3>
+          <span className="eyebrow">Inventory</span>
+          {isCollectedScan(a.last_scan_status) && <h3><span className={statusClass(a.last_scan_status ?? undefined)}>{formatStatus(a.last_scan_status)}</span></h3>}
           <p>Last successful inventory: {fmt(a.last_scan_at)}</p>
         </div>
         <div>

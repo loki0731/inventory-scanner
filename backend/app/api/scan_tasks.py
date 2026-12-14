@@ -2,16 +2,18 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import PlainTextResponse, StreamingResponse
-from pydantic import StringConstraints
-from sqlalchemy import case, func, select
+from pydantic import Field, StringConstraints
+from sqlalchemy import case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.assets import parse_targets, queue_bulk_targets, validate_bulk_credential
+from app.api.assets import parse_targets, queue_bulk_targets, validate_credentials
 from app.core.auth import require_api_token
 from app.db.database import get_session
-from app.db.models import ScanTask, ScanTaskRun, ScanTaskTarget
+from app.db.models import Scan, ScanTask, ScanTaskRun, ScanTaskTarget, utcnow
 from app.schemas import BulkScanCreate
+from app.domain.task_credentials import task_credential_ids
 from app.services.audit import audit
+from app.services.catalogue_lock import lock_catalogue
 
 router = APIRouter(prefix="/api/v1/scan-tasks", dependencies=[Depends(require_api_token)])
 
@@ -24,15 +26,23 @@ effective_status = case(
 
 class TaskConfiguration(BulkScanCreate):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
+    credential_id: int | None = Field(default=None, gt=0)
+    credential_ids: list[Annotated[int, Field(gt=0)]] | None = None
+
+    def settings(self) -> dict:
+        configuration = self.model_dump(mode="json", exclude={"name"})
+        ids = task_credential_ids(configuration)
+        return {**configuration, "credential_ids": ids, "credential_id": ids[0] if ids else None}
+
 
 
 def task_document(task: ScanTask) -> dict:
-    return {"id": task.id, "name": task.name, **task.configuration, "created_at": task.created_at}
+    return {"id": task.id, "name": task.name, **task.configuration, "credential_ids": task_credential_ids(task.configuration), "created_at": task.created_at}
 
 
 def run_document(run: ScanTaskRun, counts: dict[str, int]) -> dict:
     return {"id": run.id, "task_id": run.task_id, "name": run.name, **run.configuration,
-            "created_at": run.created_at, "counts": counts}
+            "credential_ids": task_credential_ids(run.configuration), "created_at": run.created_at, "counts": counts}
 
 
 def validated_targets(text: str) -> list[str]:
@@ -71,10 +81,15 @@ async def task_has_active_run(db: AsyncSession, task_id: int) -> bool:
     return active is not None
 
 
-async def start_run(db: AsyncSession, task: ScanTask, config: BulkScanCreate, targets: list[str]) -> dict:
+async def start_run(db: AsyncSession, task: ScanTask, targets: list[str]) -> dict:
+    ids = task_credential_ids(task.configuration)
+    if not ids:
+        raise HTTPException(400, "Choose a replacement credential in task settings before running again")
     if await task_has_active_run(db, task.id):
         raise HTTPException(409, "This task already has an active run")
 
+    await validate_credentials(db, ids, task.configuration["platform"])
+    config = BulkScanCreate.model_validate({**task.configuration, "credential_id": ids[0]})
     result = await queue_bulk_targets(db, config, targets, task_credential=True)
     run = ScanTaskRun(task_id=task.id, name=task.name, configuration=task.configuration)
     db.add(run)
@@ -107,10 +122,11 @@ async def list_tasks(db: Annotated[AsyncSession, Depends(get_session)],
 @router.post("", status_code=201)
 async def create_task(data: TaskConfiguration, db: Annotated[AsyncSession, Depends(get_session)]):
     targets = validated_targets(data.targets)
-    task = ScanTask(name=data.name, configuration=data.model_dump(mode="json", exclude={"name"}))
+    await lock_catalogue(db)
+    task = ScanTask(name=data.name, configuration=data.settings())
     db.add(task)
     await db.flush()
-    run = await start_run(db, task, data, targets)
+    run = await start_run(db, task, targets)
     document = {**task_document(task), "latest_run": run}
     await db.commit()
     return document
@@ -119,10 +135,12 @@ async def create_task(data: TaskConfiguration, db: Annotated[AsyncSession, Depen
 @router.put("/{task_id}")
 async def edit_task(task_id: int, data: TaskConfiguration, db: Annotated[AsyncSession, Depends(get_session)]):
     validated_targets(data.targets)
+    await lock_catalogue(db)
     task = await task_or_404(db, task_id, lock=True)
-    await validate_bulk_credential(db, data)
+    configuration = data.settings()
+    await validate_credentials(db, configuration["credential_ids"], data.platform)
     task.name = data.name
-    task.configuration = data.model_dump(mode="json", exclude={"name"})
+    task.configuration = configuration
     document = task_document(task)
     await db.commit()
     return document
@@ -130,9 +148,15 @@ async def edit_task(task_id: int, data: TaskConfiguration, db: Annotated[AsyncSe
 
 @router.delete("/{task_id}", status_code=204)
 async def delete_task(task_id: int, db: Annotated[AsyncSession, Depends(get_session)]) -> None:
+    await lock_catalogue(db)
     task = await task_or_404(db, task_id, lock=True)
-    if await task_has_active_run(db, task.id):
-        raise HTTPException(409, "Cancel active scans in Individual runs before deleting this task")
+    scan_ids = select(ScanTaskTarget.scan_id).join(ScanTaskRun).where(ScanTaskRun.task_id == task_id)
+    now = utcnow()
+    await db.execute(update(Scan).where(Scan.id.in_(scan_ids), Scan.status == "QUEUED").values(
+        status="CANCELLED", finished_at=now, cancel_requested_at=now, error="Scan task deleted",
+    ))
+    await db.execute(update(Scan).where(Scan.id.in_(scan_ids), Scan.status == "RUNNING",
+                                        Scan.cancel_requested_at.is_(None)).values(cancel_requested_at=now))
     await db.delete(task)
     await audit(db, "scan_task.deleted", "scan_task", task_id)
     await db.commit()
@@ -140,9 +164,9 @@ async def delete_task(task_id: int, db: Annotated[AsyncSession, Depends(get_sess
 
 @router.post("/{task_id}/runs", status_code=202)
 async def rerun_task(task_id: int, db: Annotated[AsyncSession, Depends(get_session)]):
+    await lock_catalogue(db)
     task = await task_or_404(db, task_id, lock=True)
-    config = BulkScanCreate.model_validate(task.configuration)
-    run = await start_run(db, task, config, validated_targets(config.targets))
+    run = await start_run(db, task, validated_targets(task.configuration["targets"]))
     await db.commit()
     return run
 
@@ -258,6 +282,10 @@ def render_log(run: dict) -> str:
             lines.append(f"  Collectors: {result.get('collectors_ok', 0)} successful, {result.get('collectors_failed', 0)} incomplete or failed")
         if target["error"]:
             lines.append(f"  Reason: {line(target['error'])}")
+        for attempt in result.get("credential_attempts", []):
+            lines.append(f"  Credential #{attempt['credential_id']}: {label(attempt['status'])}")
+            if attempt.get("error"):
+                lines.append(f"    Reason: {line(attempt['error'])}")
         for entry in result.get("coverage", []):
             lines.append(f"  - {line(entry['source'])} ({line(entry['collector'] or 'collector not available')}): {label(entry['status'] or 'unknown')}")
         for entry in result.get("collector_errors", []):
