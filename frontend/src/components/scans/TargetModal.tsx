@@ -5,6 +5,7 @@ import { Field } from '../common/Field';
 import { Modal } from '../common/Modal';
 import { weekdays } from '../../utils/format';
 import { CredentialPicker } from './CredentialPicker';
+import { ProjectPicker } from './ProjectPicker';
 
 export function TargetModal({ mode, asset, onClose, onSaved }: {
   mode: 'run' | 'schedule';
@@ -17,6 +18,7 @@ export function TargetModal({ mode, asset, onClose, onSaved }: {
   const [total, setTotal] = useState(0);
   const [selected, setSelected] = useState(asset);
   const [credentialIds, setCredentialIds] = useState<number[]>(asset?.credential_id ? [asset.credential_id] : []);
+  const [projects, setProjects] = useState<string[]>([]);
   const [weekday, setWeekday] = useState(asset?.schedule?.weekday ?? 0);
   const [time, setTime] = useState(asset?.schedule?.time ?? '09:00');
   const [timezone, setTimezone] = useState(asset?.schedule?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone);
@@ -48,7 +50,7 @@ export function TargetModal({ mode, asset, onClose, onSaved }: {
           body: JSON.stringify({
             name: `Inventory · ${selected.hostname}`.slice(0, 160),
             targets: selected.ip_address, platform: selected.platform,
-            credential_ids: credentialIds,
+            credential_ids: credentialIds, projects,
           }),
         });
         onSaved(task.id);
@@ -93,8 +95,10 @@ export function TargetModal({ mode, asset, onClose, onSaved }: {
             {total > results.length && <small className="muted">Showing the first {results.length} results. Refine the search to find other assets.</small>}
           </Field>
         </>}
-        {mode === 'run' && selected && <CredentialPicker platform={selected.platform}
-          selected={credentialIds} onChange={setCredentialIds} />}
+        {mode === 'run' && selected && <>
+          <CredentialPicker platform={selected.platform} selected={credentialIds} onChange={setCredentialIds} />
+          <ProjectPicker selected={projects} onChange={setProjects} />
+        </>}
         {mode === 'schedule' && <>
           <Field label="Day of week">
             <select value={weekday} onChange={(e) => setWeekday(Number(e.target.value))}>

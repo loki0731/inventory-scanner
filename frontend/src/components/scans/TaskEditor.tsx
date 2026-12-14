@@ -5,6 +5,7 @@ import { parseLabels } from '../../utils/format';
 import { Field } from '../common/Field';
 import { Modal } from '../common/Modal';
 import { CredentialPicker } from './CredentialPicker';
+import { ProjectPicker } from './ProjectPicker';
 
 export function TaskEditor({ task, onClose, onSaved }: {
   task?: ScanTask;
@@ -16,7 +17,7 @@ export function TaskEditor({ task, onClose, onSaved }: {
   const [platform, setPlatform] = useState(task?.platform ?? 'windows');
   const [credentialIds, setCredentialIds] = useState(task?.credential_ids ??
     (task?.credential_id == null ? [] : [task.credential_id]));
-  const [projects, setProjects] = useState(task?.projects.join(', ') ?? '');
+  const [projects, setProjects] = useState<string[]>(task?.projects ?? []);
   const [tags, setTags] = useState(task?.tags.join(', ') ?? '');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
@@ -30,7 +31,7 @@ export function TaskEditor({ task, onClose, onSaved }: {
         method: task ? 'PUT' : 'POST',
         body: JSON.stringify({
           name, targets, platform, credential_ids: credentialIds,
-          projects: parseLabels(projects), tags: parseLabels(tags),
+          projects, tags: parseLabels(tags),
         }),
       });
       onSaved(updated);
@@ -57,9 +58,7 @@ export function TaskEditor({ task, onClose, onSaved }: {
           </select>
         </Field>
         <CredentialPicker platform={platform} selected={credentialIds} onChange={setCredentialIds} />
-        <Field label="Projects (comma-separated)">
-          <input value={projects} onChange={(e) => setProjects(e.target.value)} />
-        </Field>
+        <ProjectPicker selected={projects} onChange={setProjects} />
         <Field label="Tags (comma-separated)">
           <input value={tags} onChange={(e) => setTags(e.target.value)} />
         </Field>

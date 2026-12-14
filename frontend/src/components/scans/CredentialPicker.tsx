@@ -19,12 +19,12 @@ export function CredentialPicker({ platform, selected, onChange }: {
   }, []);
 
   const available = credentials?.filter((item) => (item.type === 'winrm_password') === (platform === 'windows'));
-  return <fieldset className="task-credential-picker full">
+  return <fieldset className="task-choice-picker full">
     <legend>Credentials</legend>
     {error ? <div className="alert error" role="alert">{error}</div> :
       !available ? <small className="muted">Loading credentials…</small> :
       available.length === 0 ? <small className="muted">No credentials for this platform.</small> :
-      <div className="task-credential-options">
+      <div className="task-choice-options">
         {available.map((item) => <label key={item.id}>
           <input type="checkbox" checked={selected.includes(item.id)} onChange={(e) => onChange(
             e.target.checked ? [...selected, item.id] : selected.filter((id) => id !== item.id),
