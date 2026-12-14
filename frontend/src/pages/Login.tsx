@@ -1,7 +1,6 @@
 import { FormEvent, useEffect, useState } from 'react';
 import { api, setToken, clearToken } from '../api/client';
 import { Identity } from '../auth/access';
-import backstage from '../assets/backstage.png';
 import { PasswordPair } from '../components/common/PasswordPair';
 
 export function Login({ onLogin }: { onLogin: (identity: Identity) => void }) {
@@ -84,9 +83,7 @@ export function Login({ onLogin }: { onLogin: (identity: Identity) => void }) {
     }
   }
 
-  const artwork = <img className="login-art" src={backstage} width={1774} height={887}
-    alt="Inventory Scanner — Asset & Software Inventory" />;
-  if (!setupLoaded) return <div className="login-page">{artwork}<section className="login-card">
+  if (!setupLoaded) return <div className="login-page"><section className="login-card">
     <h1>Inventory Scanner</h1>
     {setupError ? <>
       <div className="alert error" role="alert">{setupError}</div>
@@ -95,7 +92,6 @@ export function Login({ onLogin }: { onLogin: (identity: Identity) => void }) {
   </section></div>;
 
   return <div className="login-page">
-    {artwork}
     <form className="login-card" onSubmit={submit}>
       <div className="brand-mark">IS</div>
       <h1>{mode === 'setup' ? 'Set up administrator' : mode === 'register' ? 'Register' : 'Sign in'}</h1>

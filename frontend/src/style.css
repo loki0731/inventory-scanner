@@ -80,7 +80,7 @@ nav a.nav-active .nav-icon{color:var(--accent)}
 .actions{display:flex;gap:8px}
 
 /* Metrics */
-.metric-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:14px;margin-bottom:22px}
+.metric-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;margin-bottom:16px}
 .metric,.panel{background:var(--panel);border:1px solid var(--border)}
 .metric{padding:19px;position:relative}
 
@@ -90,7 +90,7 @@ nav a.nav-active .nav-icon{color:var(--accent)}
 .metric strong.bad{color:var(--bad);}
 .metric strong.warn{color:var(--warn);}
 
-.grid-2{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-bottom:18px}
+.grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-bottom:16px}
 .panel{padding:0;overflow:hidden}
 .panel-title{padding:18px 20px;border-bottom:1px solid var(--border-soft);display:flex;align-items:center;justify-content:space-between}
 .panel-title h3,.quick h3{margin:0;font-size:15px;color:var(--text);text-transform:uppercase;letter-spacing:.03em}
@@ -106,9 +106,9 @@ nav a.nav-active .nav-icon{color:var(--accent)}
 .asset-list button:hover{background:var(--panel-alt)}
 .asset-list button>.status{margin:0}
 
-.quick{padding:18px 20px;display:flex;justify-content:space-between;gap:20px}
+.quick{padding:18px 20px;display:grid;gap:14px}
 .quick-actions{display:flex;flex-wrap:wrap;gap:8px}
-.quick-actions button{background:var(--panel-alt);border:1px solid var(--border);color:var(--text);text-transform:uppercase;font-size:12px;letter-spacing:.03em}
+.quick-actions button{flex:1 1 0;text-align:center;min-height:42px;background:var(--panel-alt);border:1px solid var(--border);color:var(--text);text-transform:uppercase;font-size:12px;letter-spacing:.03em}
 .quick-actions button:hover{border-color:var(--accent);color:var(--accent-soft-text)}
 
 .primary{background:var(--accent)!important;color:var(--accent-ink)!important;border-color:var(--accent)!important;font-weight:700;text-transform:uppercase;letter-spacing:.04em;}
@@ -238,13 +238,19 @@ button:hover:not(:disabled){filter:brightness(1.12)}
 .tabs em{font-style:normal;background:var(--panel-alt);padding:2px 6px;margin-left:5px;border:1px solid var(--border)}
 
 /* Login */
-.login-page{min-height:100vh;min-height:100dvh;display:grid;grid-template-columns:minmax(0,760px) minmax(0,390px);align-items:center;justify-content:center;align-content:center;gap:clamp(16px,4vw,48px);padding:clamp(14px,4vw,48px);background:radial-gradient(ellipse at 25% 35%,#251327,var(--bg) 67%)}
-.login-art{display:block;width:100%;height:auto;border-radius:var(--radius);border:1px solid var(--border);box-shadow:var(--surface-shadow)}
-.login-card{width:100%;min-width:0;background:var(--panel);border:1px solid var(--border);padding:clamp(18px,3vw,32px);box-shadow:var(--surface-shadow)}
+.login-page{
+  min-height:100vh;min-height:100dvh;
+  display:grid;grid-template-columns:minmax(0,410px);
+  justify-content:end;align-items:center;
+  padding:clamp(16px,5vw,88px);
+  background:linear-gradient(90deg,#0b091019 25%,#0b091054 100%),
+    url('./assets/backstage.png') center top / cover no-repeat var(--bg);
+}
+.login-card{width:100%;min-width:0;background:#15101cf5;border:1px solid var(--border);padding:clamp(18px,3vw,32px);box-shadow:0 12px 44px #0402079e}
 .login-card label+label{margin-top:12px}
 .login-card .task-notice{margin:12px 0}
 @media(max-width:850px){
-  .login-page{grid-template-columns:minmax(0,480px)}
+  .login-page{justify-content:center;background-position:center,33% top}
 }
 .login-card .brand-mark{margin-bottom:18px}
 .login-card h1{margin:0;font-size:26px;color:var(--text);}
@@ -265,7 +271,7 @@ code{font-family:'Share Tech Mono',ui-monospace,monospace;font-size:11px}
 
 /* Responsive */
 @media(max-width:1100px){
-  .metric-grid{grid-template-columns:repeat(3,1fr)}
+  .metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
   .inventory-summary{grid-template-columns:repeat(3,1fr)}
 }
 @media(max-width:800px){
@@ -279,9 +285,8 @@ code{font-family:'Share Tech Mono',ui-monospace,monospace;font-size:11px}
   .logout{font-size:16px}
   .main{margin-left:70px;width:calc(100% - 70px);padding:22px 18px}
   .topbar{height:auto}
-  .grid-2{grid-template-columns:1fr}
-  .quick{display:block}
-  .quick-actions{margin-top:14px}
+  .grid-2{grid-template-columns:minmax(0,1fr)}
+  .quick-actions button{flex:1 1 calc(50% - 8px)}
   .form-grid{grid-template-columns:1fr}
   .inventory-summary{grid-template-columns:1fr 1fr}
   .page-head{align-items:flex-start;flex-direction:column}
@@ -289,7 +294,6 @@ code{font-family:'Share Tech Mono',ui-monospace,monospace;font-size:11px}
   .actions button{flex:1}
 }
 @media(max-width:520px){
-  .metric-grid{grid-template-columns:1fr 1fr}
   .inventory-summary{grid-template-columns:1fr}
   .topbar .live{display:none}
   .main{padding:16px 10px}
