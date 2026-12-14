@@ -239,28 +239,42 @@ button:hover:not(:disabled){filter:brightness(1.12)}
 
 /* Login */
 .login-page{
+  --login-art:url('./assets/backstageSamura.png');
+  position:relative;isolation:isolate;
   min-height:100vh;min-height:100dvh;
   display:grid;grid-template-columns:minmax(0,410px);
-  justify-content:start;align-items:center;
-  padding:clamp(16px,5vw,88px);
-  padding-inline-start:clamp(32px,9vw,160px);
-  background:linear-gradient(90deg,#0b091050,#0b091008 68%),
-    url('./assets/backstage.png') center top / cover no-repeat var(--bg);
+  justify-content:end;align-items:start;
+  /* Keep the form below the wordmark baked into the top of the artwork. */
+  padding:calc(max(11.5vw,23dvh) + clamp(24px,4dvh,48px))
+    max(16px,calc(max(22vw,44dvh) - 205px)) 32px 16px;
+  background:linear-gradient(90deg,#0b091005 36%,#0b091028 100%),
+    var(--login-art) right top / cover no-repeat var(--bg);
 }
 .login-card{
+  position:relative;
   width:100%;min-width:0;background:rgb(21 16 28 / .70);
   backdrop-filter:blur(14px);border:1px solid var(--border);
   padding:clamp(18px,3vw,32px);box-shadow:0 12px 44px #0402079e
 }
 .login-card label+label{margin-top:12px}
 .login-card .task-notice{margin:12px 0}
-@media(max-width:850px){
-  .login-page{justify-content:center;padding-inline:clamp(16px,5vw,40px);background-position:center,33% top}
+@media(max-width:850px), (max-aspect-ratio:4/3){
+  .login-page{
+    justify-content:center;
+    padding:calc(clamp(106px,28vw,192px) + 24px) clamp(16px,5vw,40px) 28px;
+    background-position:center,24% top;
+  }
+  .login-page::before{
+    content:"";position:absolute;inset:0 0 auto;height:clamp(136px,35vw,235px);
+    background:var(--login-art) right top / min(238vw,1680px) auto no-repeat;
+    mask-image:linear-gradient(#000 76%,transparent);
+    pointer-events:none;
+  }
 }
-.login-card h1{margin:0;font-size:26px;color:var(--text);}
+.login-card h1{margin:0 0 16px;font-size:26px;color:var(--text)}
 .login-card p{color:var(--text-muted);font-size:13px;margin:7px 0 24px;font-family:'Share Tech Mono',monospace}
 .login-card label{display:flex;flex-direction:column;gap:7px;font-size:11px;font-weight:700;color:var(--accent-soft-text);text-transform:uppercase;letter-spacing:.05em}
-.login-card .primary{margin-top:5px}
+.login-card .primary{margin-top:16px}
 .login-card .alert{margin-top:14px}
 .login-card .full{width:100%}
 
