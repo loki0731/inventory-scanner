@@ -431,10 +431,11 @@ tbody tr{transition:background-color var(--motion)}
 .active-scans{padding:10px 14px;border-bottom:1px solid var(--surface-divider);font-size:13px}
 .active-scans summary{cursor:pointer}
 .active-scans>div{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:6px}
-.task-choice-picker{min-width:0;margin:0;padding:8px 12px;border:1px solid var(--surface-divider);border-radius:8px}
-.task-choice-picker legend{font-size:13px;font-weight:600}
-.task-choice-options{max-height:180px;overflow:auto;display:grid;gap:6px}
-.task-choice-options label{display:flex;align-items:center;gap:8px}
-.task-choice-options input{width:auto;min-height:0;margin:0}
 .software-evidence summary{cursor:pointer}
 .software-evidence ul{padding-left:16px;margin:6px 0;color:var(--text-muted);font-size:11px}
+
+.task-credential-select .membership-list{margin-top:8px;margin-bottom:0}
+.login-switch{display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:12px}
+.login-switch button{background:transparent}
+.access-permissions{margin:0;padding:12px;border:1px solid var(--surface-divider);border-radius:8px;display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px}
+.access-permissions input{width:auto;min-height:0}

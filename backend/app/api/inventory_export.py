@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.background import BackgroundTask
 
-from app.core.auth import require_api_token
+from app.core.auth import require_permission
 from app.db.database import get_session
 from app.db.models import InventorySnapshot, Scan
 from app.services.inventory_export import (
@@ -18,12 +18,11 @@ from app.services.inventory_export import (
 router = APIRouter(
     prefix="/api/v1/exports/inventory",
     tags=["Inventory files"],
-    dependencies=[Depends(require_api_token)],
 )
 DB = Annotated[AsyncSession, Depends(get_session)]
 
 
-@router.post("/preview", response_model=ExportPreview)
+@router.post("/preview", response_model=ExportPreview, dependencies=[Depends(require_permission("exports:read"))])
 async def preview(selection: ExportSelection, db: DB):
     try:
         return await generate_export(db, selection, preview=True)
@@ -38,6 +37,7 @@ async def preview(selection: ExportSelection, db: DB):
         200: {"description": "UTF-8 inventory JSON attachment", "content": {"application/json": {}}},
         413: {"description": "Export exceeds configured size limit"},
     },
+    dependencies=[Depends(require_permission("exports:read"))],
 )
 async def download(selection: ExportSelection, db: DB):
     try:
@@ -64,7 +64,7 @@ async def download(selection: ExportSelection, db: DB):
     )
 
 
-@router.get("/snapshots")
+@router.get("/snapshots", dependencies=[Depends(require_permission("exports:read"))])
 async def snapshots(
     db: DB, asset_id: DatabaseID,
     before_id: DatabaseID | None = None,

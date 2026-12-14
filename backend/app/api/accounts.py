@@ -1,0 +1,303 @@
+from datetime import timedelta
+import secrets
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, field_validator
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
+
+from app.core.auth import SESSION_COOKIE, Principal, current_principal, require_permission, token_digest, api_token_enabled
+from app.core.config import settings
+from app.core.passwords import hash_password, verify_password
+from app.core.permissions import PERMISSIONS
+from app.db.database import get_session
+from app.db.models import AccessRole, AccountSession, AdministratorSetup, AuthLimit, UserAccount, utcnow
+from app.services.audit import audit
+
+auth_router = APIRouter(prefix="/api/v1/auth")
+access_router = APIRouter(prefix="/api/v1/access", dependencies=[Depends(require_permission("access:manage"))])
+DB = Annotated[AsyncSession, Depends(get_session)]
+CURRENT = Annotated[Principal, Depends(current_principal)]
+SESSION_SECONDS = 8 * 60 * 60
+INITIAL_ADMIN_USERNAME = "administrator"
+
+
+class LoginData(BaseModel):
+    username: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=64, pattern=r"^[a-zA-Z0-9_.-]+$")]
+    password: SecretStr = Field(min_length=1, max_length=256)
+
+
+class Registration(LoginData):
+    password: SecretStr = Field(min_length=12, max_length=256)
+
+
+class SetupPassword(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    password: SecretStr = Field(min_length=12, max_length=256)
+
+
+class RoleSettings(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+    permissions: list[str] = Field(max_length=len(PERMISSIONS))
+
+    @field_validator("permissions")
+    @classmethod
+    def validate_permissions(cls, values: list[str]) -> list[str]:
+        if set(values).difference(PERMISSIONS):
+            raise ValueError("Unknown permission")
+        return sorted(set(values))
+
+
+class UserAccess(BaseModel):
+    role_id: int | None = Field(gt=0)
+    enabled: bool
+
+
+class UserCreation(Registration, UserAccess):
+    pass
+
+
+def regular_username(value: str) -> str:
+    name = value.lower()
+    if name == INITIAL_ADMIN_USERNAME:
+        raise HTTPException(422, "This username is reserved for the initial administrator")
+    return name
+
+
+async def rate_limit(db: AsyncSession, limits: dict[str, int]) -> None:
+    bucket = int(utcnow().timestamp()) // 300
+    await db.execute(delete(AuthLimit).where(AuthLimit.bucket < bucket - 1))
+    exceeded = False
+    for key, threshold in sorted(limits.items()):
+        hashed = token_digest(key)
+        count = await db.scalar(
+            insert(AuthLimit).values(key=hashed, bucket=bucket, attempts=1)
+            .on_conflict_do_update(index_elements=[AuthLimit.key, AuthLimit.bucket],
+                                   set_={"attempts": AuthLimit.attempts + 1})
+            .returning(AuthLimit.attempts)
+        )
+        exceeded |= count > threshold
+    await db.commit()
+    if exceeded:
+        raise HTTPException(429, "Too many attempts. Try again in a few minutes.", headers={"Retry-After": "300"})
+
+
+def client_address(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+@auth_router.post("/register", status_code=202)
+async def register(data: Registration, request: Request, db: DB):
+    await rate_limit(db, {f"register:{client_address(request)}": 20})
+    username = regular_username(data.username)
+    password_hash = await run_in_threadpool(hash_password, data.password.get_secret_value())
+    user_id = await db.scalar(
+        insert(UserAccount).values(username=username, password_hash=password_hash, enabled=False)
+        .on_conflict_do_nothing(index_elements=[UserAccount.username]).returning(UserAccount.id)
+    )
+    if user_id is not None:
+        await audit(db, "user.registered", "user", user_id)
+    await db.commit()
+    return {"message": "Registration submitted. An administrator must activate the account and assign a role."}
+
+
+@auth_router.post("/login", status_code=204)
+async def login(data: LoginData, request: Request, response: Response, db: DB):
+    username = data.username.lower()
+    await rate_limit(db, {f"login:account:{username}": 10, f"login:ip:{client_address(request)}": 120})
+    user = await db.scalar(select(UserAccount).where(UserAccount.username == username))
+    valid = await run_in_threadpool(verify_password, data.password.get_secret_value(), user.password_hash if user else None)
+    if not valid or user is None:
+        raise HTTPException(401, "Invalid username or password")
+    user = await db.get(UserAccount, user.id, with_for_update=True, populate_existing=True)
+    if user is None or not user.enabled or user.role_id is None:
+        raise HTTPException(403, "Account is waiting for activation and role assignment")
+    await audit(db, "user.signed_in", "user", user.id)
+    await start_session(request, response, db, user.id)
+
+
+async def start_session(request: Request, response: Response, db: AsyncSession, user_id: int) -> None:
+    now = utcnow()
+    token = secrets.token_urlsafe(32)
+    await db.execute(delete(AccountSession).where(AccountSession.expires_at <= now))
+    previous = request.cookies.get(SESSION_COOKIE)
+    if previous:
+        await db.execute(delete(AccountSession).where(AccountSession.token_hash == token_digest(previous)))
+    db.add(AccountSession(token_hash=token_digest(token), user_id=user_id,
+                          expires_at=now + timedelta(seconds=SESSION_SECONDS)))
+    await db.commit()
+    response.headers["Cache-Control"] = "no-store"
+    response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_SECONDS, httponly=True,
+                        secure=settings.session_cookie_secure or request.url.scheme == "https",
+                        samesite="strict", path="/api/v1")
+
+
+@auth_router.get("/setup")
+async def setup_status(response: Response, db: DB):
+    setup = await db.get(AdministratorSetup, 1)
+    response.headers["Cache-Control"] = "no-store"
+    return {"required": setup is not None and setup.completed_at is None,
+            "api_token_enabled": api_token_enabled()}
+
+
+@auth_router.post("/setup", status_code=204)
+async def set_up_administrator(data: SetupPassword, request: Request, response: Response, db: DB):
+    await rate_limit(db, {f"setup:{client_address(request)}": 10})
+    claimed = await db.scalar(
+        update(AdministratorSetup).where(
+            AdministratorSetup.id == 1, AdministratorSetup.completed_at.is_(None)
+        ).values(completed_at=utcnow()).returning(AdministratorSetup.id)
+    )
+    if claimed is None:
+        raise HTTPException(409, "Administrator setup is already complete")
+
+    role = await db.scalar(select(AccessRole).where(AccessRole.name == "Administrator").with_for_update())
+    if role is None or set(role.permissions) != set(PERMISSIONS):
+        # An existing customized role may already be assigned to other users.
+        role = AccessRole(name=f"Setup administrator {secrets.token_hex(8)}", permissions=list(PERMISSIONS))
+        db.add(role)
+        await db.flush()
+
+    password_hash = await run_in_threadpool(hash_password, data.password.get_secret_value())
+    user_id = await db.scalar(
+        insert(UserAccount).values(username=INITIAL_ADMIN_USERNAME, password_hash=password_hash, enabled=True)
+        .on_conflict_do_update(
+            index_elements=[UserAccount.username],
+            set_={"password_hash": password_hash, "enabled": True},
+            where=UserAccount.enabled.is_(False) & UserAccount.role_id.is_(None),
+        ).returning(UserAccount.id)
+    )
+    if user_id is None:
+        raise HTTPException(409, "The administrator username is already assigned to an existing account")
+    await db.execute(delete(AccountSession).where(AccountSession.user_id == user_id))
+
+    await db.execute(update(UserAccount).where(UserAccount.id == user_id).values(role_id=role.id))
+    await audit(db, "administrator.setup_completed", "user", user_id)
+    await start_session(request, response, db, user_id)
+
+
+@auth_router.get("/me")
+async def me(principal: CURRENT, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return {"username": principal.username, "permissions": sorted(principal.permissions), "user_id": principal.user_id}
+
+
+@auth_router.post("/logout", status_code=204)
+async def logout(request: Request, response: Response, db: DB, principal: CURRENT):
+    token = request.cookies.get(SESSION_COOKIE)
+    if token:
+        await db.execute(delete(AccountSession).where(AccountSession.token_hash == token_digest(token)))
+        await db.commit()
+    response.delete_cookie(SESSION_COOKIE, path="/api/v1", httponly=True, samesite="strict",
+                           secure=settings.session_cookie_secure or request.url.scheme == "https")
+
+
+def role_view(role: AccessRole) -> dict:
+    return {"id": role.id, "name": role.name, "permissions": role.permissions}
+
+
+@access_router.get("/roles")
+async def roles(db: DB):
+    items = (await db.scalars(select(AccessRole).order_by(AccessRole.name))).all()
+    return {"items": [role_view(role) for role in items], "permissions": PERMISSIONS}
+
+
+@access_router.post("/roles", status_code=201)
+async def create_role(data: RoleSettings, db: DB, actor: CURRENT):
+    row = (await db.execute(
+        insert(AccessRole).values(name=data.name, permissions=data.permissions)
+        .on_conflict_do_nothing(index_elements=[AccessRole.name]).returning(AccessRole)
+    )).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(409, "A role with this name already exists")
+    result = role_view(row)
+    await audit(db, "role.created", "role", row.id, details={"actor": actor.username})
+    await db.commit()
+    return result
+
+
+@access_router.put("/roles/{role_id}")
+async def update_role(role_id: int, data: RoleSettings, db: DB, actor: CURRENT):
+    from sqlalchemy.exc import IntegrityError
+
+    role = await db.get(AccessRole, role_id, with_for_update=True)
+    if role is None:
+        raise HTTPException(404, "Role not found")
+    role.name = data.name
+    role.permissions = data.permissions
+    result = role_view(role)
+    await audit(db, "role.updated", "role", role.id, details={"actor": actor.username})
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(409, "A role with this name already exists") from exc
+    return result
+
+
+@access_router.delete("/roles/{role_id}", status_code=204)
+async def delete_role(role_id: int, db: DB, actor: CURRENT):
+    role = await db.get(AccessRole, role_id, with_for_update=True)
+    if role is None:
+        raise HTTPException(404, "Role not found")
+    await db.delete(role)
+    await audit(db, "role.deleted", "role", role_id, details={"actor": actor.username})
+    await db.commit()
+
+
+def user_view(user: UserAccount) -> dict:
+    return {"id": user.id, "username": user.username, "enabled": user.enabled,
+            "role_id": user.role_id, "created_at": user.created_at}
+
+
+@access_router.get("/users")
+async def users(db: DB, limit: Annotated[int, Query(ge=1, le=100)] = 25,
+                offset: Annotated[int, Query(ge=0)] = 0):
+    items = (await db.scalars(select(UserAccount).order_by(UserAccount.id.desc()).offset(offset).limit(limit))).all()
+    total = await db.scalar(select(func.count()).select_from(UserAccount))
+    return {"items": [user_view(user) for user in items], "total": total}
+
+
+async def validate_user_access(db: AsyncSession, data: UserAccess) -> None:
+    if data.role_id is not None and await db.get(AccessRole, data.role_id, with_for_update={"read": True}) is None:
+        raise HTTPException(422, "Role not found")
+    if data.enabled and data.role_id is None:
+        raise HTTPException(422, "Assign a role before activating the account")
+
+
+@access_router.post("/users", status_code=201)
+async def create_user(data: UserCreation, db: DB, actor: CURRENT):
+    username = regular_username(data.username)
+    await validate_user_access(db, data)
+    password_hash = await run_in_threadpool(hash_password, data.password.get_secret_value())
+    user = (await db.execute(
+        insert(UserAccount).values(username=username, password_hash=password_hash,
+                                   enabled=data.enabled, role_id=data.role_id)
+        .on_conflict_do_nothing(index_elements=[UserAccount.username]).returning(UserAccount)
+    )).scalar_one_or_none()
+    if user is None:
+        raise HTTPException(409, "That username already exists")
+    result = user_view(user)
+    await audit(db, "user.created", "user", user.id, details={"actor": actor.username})
+    await db.commit()
+    return result
+
+
+@access_router.put("/users/{user_id}")
+async def assign_access(user_id: int, data: UserAccess, db: DB, actor: CURRENT):
+    await validate_user_access(db, data)
+    user = await db.get(UserAccount, user_id, with_for_update=True)
+    if user is None:
+        raise HTTPException(404, "User not found")
+    user.role_id = data.role_id
+    user.enabled = data.enabled
+    if not user.enabled:
+        await db.execute(delete(AccountSession).where(AccountSession.user_id == user_id))
+    result = user_view(user)
+    await audit(db, "user.access_updated", "user", user_id,
+                details={"actor": actor.username, "role_id": data.role_id, "enabled": data.enabled})
+    await db.commit()
+    return result

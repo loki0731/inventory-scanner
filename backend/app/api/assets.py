@@ -5,7 +5,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.dialects.postgresql import insert
 
-from app.core.auth import require_api_token
+from app.core.auth import require_permission
 from app.db.database import get_session
 from app.db.models import Asset, Credential, Project, Scan, ScanTask, utcnow
 from app.schemas import (
@@ -25,11 +25,10 @@ from app.services.scan_queue import ActiveScanError, AssetNotFoundError, create_
 
 router = APIRouter(
     prefix="/api/v1/assets",
-    dependencies=[Depends(require_api_token)],
 )
 
 
-@router.get("", response_model=Page[AssetOut])
+@router.get("", response_model=Page[AssetOut], dependencies=[Depends(require_permission("assets:read"))])
 async def list_assets(
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
@@ -74,7 +73,7 @@ async def list_assets(
     )
 
 
-@router.get("/projects")
+@router.get("/projects", dependencies=[Depends(require_permission("projects:read"))])
 async def list_projects(db: AsyncSession = Depends(get_session)):
     labels = func.json_array_elements_text(Asset.projects).column_valued(joins_implicitly=True)
     rows = (await db.execute(
@@ -92,12 +91,25 @@ async def list_projects(db: AsyncSession = Depends(get_session)):
 
 
 async def register_projects(db: AsyncSession, names: list[str]) -> None:
-    if names:
-        await db.execute(insert(Project).values([{"name": name} for name in sorted(set(names))])
-                         .on_conflict_do_nothing())
+    if not names:
+        return
+    principal = db.info.get("principal")
+    if principal is not None and not principal.allows("projects:manage"):
+        existing = set((await db.scalars(select(Project.name).where(Project.name.in_(names)))).all())
+        if set(names) - existing:
+            raise HTTPException(403, "Project management permission is required to create a project")
+        return
+    await db.execute(insert(Project).values([{"name": name} for name in sorted(set(names))])
+                     .on_conflict_do_nothing())
 
 
-@router.post("/projects", status_code=201)
+def require_schedule_access(db: AsyncSession) -> None:
+    principal = db.info.get("principal")
+    if principal is not None and not principal.allows("scans:manage"):
+        raise HTTPException(403, "Scan management permission is required to change a schedule")
+
+
+@router.post("/projects", status_code=201, dependencies=[Depends(require_permission("projects:manage"))])
 async def create_project(data: ProjectCreate, db: AsyncSession = Depends(get_session)):
     await lock_catalogue(db)
     if await db.get(Project, data.name) is not None:
@@ -126,7 +138,7 @@ async def rewrite_project_memberships(db: AsyncSession, name: str, replacement: 
         task.configuration = {**task.configuration, "projects": rewrite(task.configuration["projects"])}
 
 
-@router.put("/projects")
+@router.put("/projects", dependencies=[Depends(require_permission("projects:manage"))])
 async def rename_project(data: ProjectCreate, name: Annotated[str, Query(min_length=1, max_length=100)],
                          db: AsyncSession = Depends(get_session)):
     await lock_catalogue(db)
@@ -143,7 +155,7 @@ async def rename_project(data: ProjectCreate, name: Annotated[str, Query(min_len
     return {"name": data.name}
 
 
-@router.delete("/projects", status_code=204)
+@router.delete("/projects", status_code=204, dependencies=[Depends(require_permission("projects:manage"))])
 async def delete_project(name: Annotated[str, Query(min_length=1, max_length=100)],
                          db: AsyncSession = Depends(get_session)) -> None:
     await lock_catalogue(db)
@@ -156,11 +168,13 @@ async def delete_project(name: Annotated[str, Query(min_length=1, max_length=100
     await db.commit()
 
 
-@router.post("", response_model=AssetOut, status_code=201)
+@router.post("", response_model=AssetOut, status_code=201, dependencies=[Depends(require_permission("assets:manage"))])
 async def create_asset(
     data: AssetCreate,
     db: AsyncSession = Depends(get_session),
 ):
+    if data.schedule is not None:
+        require_schedule_access(db)
     await lock_catalogue(db)
     if data.credential_id:
         credential = await db.get(
@@ -190,7 +204,7 @@ async def create_asset(
     return AssetOut.model_validate(obj)
 
 
-@router.post("/bulk-scan", status_code=202)
+@router.post("/bulk-scan", status_code=202, dependencies=[Depends(require_permission("scans:manage"))])
 async def bulk_scan(data: BulkScanCreate, db: AsyncSession = Depends(get_session)):
     try:
         selection = await discover_targets(data.targets)
@@ -278,7 +292,7 @@ async def queue_bulk_targets(
     return {"queued": queued, "skipped": skipped}
 
 
-@router.get("/{asset_id}", response_model=AssetOut)
+@router.get("/{asset_id}", response_model=AssetOut, dependencies=[Depends(require_permission("assets:read"))])
 async def get_asset(
     asset_id: int,
     db: AsyncSession = Depends(get_session),
@@ -294,12 +308,14 @@ async def get_asset(
     return AssetOut.model_validate(obj)
 
 
-@router.put("/{asset_id}", response_model=AssetOut)
+@router.put("/{asset_id}", response_model=AssetOut, dependencies=[Depends(require_permission("assets:manage"))])
 async def update_asset(
     asset_id: int,
     data: AssetUpdate,
     db: AsyncSession = Depends(get_session),
 ):
+    if {"schedule", "enabled"} & data.model_fields_set:
+        require_schedule_access(db)
     if {"ip_address", "projects", "credential_id"} & data.model_fields_set:
         await lock_catalogue(db)
     obj = await db.get(Asset, asset_id, with_for_update=True)
@@ -351,7 +367,7 @@ async def update_asset(
     return AssetOut.model_validate(obj)
 
 
-@router.delete("/{asset_id}", status_code=204)
+@router.delete("/{asset_id}", status_code=204, dependencies=[Depends(require_permission("assets:manage"))])
 async def delete_asset(
     asset_id: int,
     db: AsyncSession = Depends(get_session),
@@ -375,6 +391,7 @@ async def delete_asset(
     "/{asset_id}/scan",
     response_model=ScanCreateOut,
     status_code=202,
+    dependencies=[Depends(require_permission("scans:manage"))],
 )
 async def manual_scan(
     asset_id: int,
@@ -396,6 +413,7 @@ async def manual_scan(
 @router.post(
     "/{asset_id}/enable",
     response_model=AssetOut,
+    dependencies=[Depends(require_permission("assets:manage")), Depends(require_permission("scans:manage"))],
 )
 async def set_enabled(
     asset_id: int,
@@ -421,6 +439,7 @@ async def set_enabled(
 @router.post(
     "/{asset_id}/disable",
     response_model=AssetOut,
+    dependencies=[Depends(require_permission("assets:manage")), Depends(require_permission("scans:manage"))],
 )
 async def set_disabled(
     asset_id: int,

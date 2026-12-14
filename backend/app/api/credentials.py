@@ -8,10 +8,10 @@ from sqlalchemy import cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.dialects.postgresql import JSONB
 
-from app.core.auth import require_api_token
+from app.core.auth import require_permission
 from app.core.security import encrypt_secret
 from app.db.database import get_session
-from app.db.models import Asset, Credential, ScanTask, ScanTaskRun
+from app.db.models import Asset, Credential, Project, ScanTask, ScanTaskRun
 from app.domain.task_credentials import task_credential_ids
 from app.schemas import (
     CredentialCreate,
@@ -27,11 +27,10 @@ logger = logging.getLogger(__name__)
 router = APIRouter(
     prefix="/api/v1/credentials",
     tags=["Credentials"],
-    dependencies=[Depends(require_api_token)],
 )
 
 
-@router.get("", response_model=Dict[str, Any])
+@router.get("", response_model=Dict[str, Any], dependencies=[Depends(require_permission("credentials:read"))])
 async def list_credentials(
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
@@ -58,7 +57,12 @@ async def list_credentials(
     }
 
 
-@router.post("", response_model=CredentialOut, status_code=201)
+async def validate_project(db: AsyncSession, name: str | None) -> None:
+    if name is not None and await db.get(Project, name) is None:
+        raise HTTPException(422, "Project not found")
+
+
+@router.post("", response_model=CredentialOut, status_code=201, dependencies=[Depends(require_permission("credentials:manage"))])
 async def create_credential(
     data: CredentialCreate,
     db: AsyncSession = Depends(get_session),
@@ -66,6 +70,9 @@ async def create_credential(
     """Create a credential. The secret is encrypted before storage."""
     logger.info(f"Creating credential: {data.name} (type={data.type})")
     
+    if data.project is not None:
+        await lock_catalogue(db)
+        await validate_project(db, data.project)
     obj = Credential(**data.model_dump(exclude={"secret"}))
     obj.encrypted_secret = encrypt_secret(data.secret)
     db.add(obj)
@@ -85,7 +92,7 @@ async def create_credential(
     return obj
 
 
-@router.put("/{credential_id}", response_model=CredentialOut)
+@router.put("/{credential_id}", response_model=CredentialOut, dependencies=[Depends(require_permission("credentials:manage"))])
 async def update_credential(
     credential_id: int,
     data: CredentialUpdate,
@@ -94,6 +101,10 @@ async def update_credential(
     """Update a credential and encrypt any replacement secret."""
     logger.info(f"Updating credential {credential_id}")
     
+    if "project" in data.model_fields_set:
+        await lock_catalogue(db)
+        await validate_project(db, data.project)
+
     obj = await db.get(Credential, credential_id)
     if not obj:
         logger.warning(f"Credential {credential_id} not found")
@@ -125,7 +136,7 @@ async def update_credential(
     return obj
 
 
-@router.delete("/{credential_id}", status_code=204)
+@router.delete("/{credential_id}", status_code=204, dependencies=[Depends(require_permission("credentials:manage"))])
 async def delete_credential(
     credential_id: int,
     db: AsyncSession = Depends(get_session),

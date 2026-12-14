@@ -4,8 +4,8 @@ import { Empty } from '../common/Empty';
 
 type Props = {
   rows: Asset[];
-  onEdit: (asset: Asset) => void;
-  onDelete: (asset: Asset) => Promise<void>;
+  onEdit?: (asset: Asset) => void;
+  onDelete?: (asset: Asset) => Promise<void>;
   onInventory: (asset: Asset) => void;
 };
 
@@ -37,8 +37,8 @@ export function AssetTable({ rows, onEdit, onDelete, onInventory }: Props) {
                 </td>
                 <td>
                   <div className="compact-actions">
-                    <button onClick={() => onEdit(asset)}>Edit</button>
-                    <button className="danger-text" onClick={() => onDelete(asset)}>Delete</button>
+                    {onEdit && <button onClick={() => onEdit(asset)}>Edit</button>}
+                    {onDelete && <button className="danger-text" onClick={() => onDelete(asset)}>Delete</button>}
                   </div>
                 </td>
               </tr>

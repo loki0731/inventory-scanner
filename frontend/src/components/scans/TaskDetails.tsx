@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useAccess } from '../../auth/access';
 import { api, downloadTaskLog } from '../../api/client';
 import { ScanTargetResult, ScanTask, ScanTaskRun } from '../../types';
 import { collectedScanStatuses, fmt, formatStatus, isCollectedScan, statusClass } from '../../utils/format';
@@ -19,6 +20,7 @@ export function TaskDetails({ task, onEdit, onRerun }: {
   onEdit: () => void;
   onRerun: () => void;
 }) {
+  const canManage = useAccess('scans:manage');
   const [history, setHistory] = useState<ScanTaskRun[]>([]);
   const [historyOffset, setHistoryOffset] = useState(0);
   const [historyTotal, setHistoryTotal] = useState(0);
@@ -85,8 +87,10 @@ export function TaskDetails({ task, onEdit, onRerun }: {
         <h3>{task.name}</h3>
         <div className="actions">
           <button onClick={() => downloadTaskLog(task.id).catch((e) => setError(e.message))}>Download task log</button>
-          <button onClick={onEdit}>Edit task</button>
-          <button className="primary" disabled={pending || active} onClick={rerun}>Run again</button>
+          {canManage && <>
+            <button onClick={onEdit}>Edit task</button>
+            <button className="primary" disabled={pending || active} onClick={rerun}>Run again</button>
+          </>}
         </div>
       </div>
       <dl className="task-configuration">

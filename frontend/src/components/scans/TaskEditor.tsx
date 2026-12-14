@@ -5,7 +5,7 @@ import { parseLabels } from '../../utils/format';
 import { Field } from '../common/Field';
 import { Modal } from '../common/Modal';
 import { CredentialPicker } from './CredentialPicker';
-import { ProjectPicker } from './ProjectPicker';
+import { ProjectSelect } from '../common/ProjectSelect';
 
 export function TaskEditor({ task, onClose, onSaved }: {
   task?: ScanTask;
@@ -15,9 +15,12 @@ export function TaskEditor({ task, onClose, onSaved }: {
   const [name, setName] = useState(task?.name ?? '');
   const [targets, setTargets] = useState(task?.targets ?? '');
   const [platform, setPlatform] = useState(task?.platform ?? 'windows');
-  const [credentialIds, setCredentialIds] = useState(task?.credential_ids ??
-    (task?.credential_id == null ? [] : [task.credential_id]));
-  const [projects, setProjects] = useState<string[]>(task?.projects ?? []);
+  const [credentialsByPlatform, setCredentialsByPlatform] = useState<Record<ScanTask['platform'], number[]>>(() => ({
+    linux: [], windows: [],
+    ...(task ? { [task.platform]: task.credential_ids ?? (task.credential_id == null ? [] : [task.credential_id]) } : {}),
+  }));
+  const credentialIds = credentialsByPlatform[platform];
+  const [project, setProject] = useState(task?.projects[0] ?? '');
   const [tags, setTags] = useState(task?.tags.join(', ') ?? '');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
@@ -31,7 +34,7 @@ export function TaskEditor({ task, onClose, onSaved }: {
         method: task ? 'PUT' : 'POST',
         body: JSON.stringify({
           name, targets, platform, credential_ids: credentialIds,
-          projects, tags: parseLabels(tags),
+          projects: project ? [project] : [], tags: parseLabels(tags),
         }),
       });
       onSaved(updated);
@@ -52,13 +55,15 @@ export function TaskEditor({ task, onClose, onSaved }: {
           <textarea required rows={4} maxLength={65536} placeholder="10.10.10.0/24 10.10.20.5" value={targets} onChange={(e) => setTargets(e.target.value)} />
         </Field>
         <Field label="Platform">
-          <select value={platform} onChange={(e) => { setPlatform(e.target.value as ScanTask['platform']); setCredentialIds([]); }}>
+          <select value={platform} onChange={(e) => setPlatform(e.target.value as ScanTask['platform'])}>
             <option value="linux">Linux / SSH</option>
             <option value="windows">Windows / WinRM</option>
           </select>
         </Field>
-        <CredentialPicker platform={platform} selected={credentialIds} onChange={setCredentialIds} />
-        <ProjectPicker selected={projects} onChange={setProjects} />
+        <CredentialPicker platform={platform} selected={credentialIds}
+          onChange={(ids) => setCredentialsByPlatform((previous) => ({ ...previous, [platform]: ids }))} />
+        <ProjectSelect selected={project} onChange={setProject} />
+        {task && task.projects.length > 1 && <small className="muted full">Saving keeps the selected project only.</small>}
         <Field label="Tags (comma-separated)">
           <input value={tags} onChange={(e) => setTags(e.target.value)} />
         </Field>

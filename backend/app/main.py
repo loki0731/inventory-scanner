@@ -5,8 +5,12 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Any, Dict
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
+from app.api.accounts import access_router, auth_router
 from app.api.assets import router as assets_router
 from app.api.credentials import router as credentials_router
 from app.api.scans import router as scans_router
@@ -54,6 +58,8 @@ app = FastAPI(
 
 # Регистрация маршрутов
 routers = [
+    auth_router,
+    access_router,
     assets_router,
     credentials_router,
     scans_router,
@@ -66,6 +72,14 @@ routers = [
 
 for router in routers:
     app.include_router(router)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    if request.url.path.startswith(("/api/v1/auth/", "/api/v1/credentials", "/api/v1/access/users")):
+        errors = [{key: entry[key] for key in ("loc", "msg", "type")} for entry in exc.errors()]
+        return JSONResponse(status_code=422, content={"detail": errors})
+    return await request_validation_exception_handler(request, exc)
 
 
 @app.get("/health", tags=["Health"])

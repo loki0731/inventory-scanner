@@ -107,6 +107,7 @@ class CredentialCreate(BaseModel):
     type: CredentialType
     username: str = Field(min_length=1, max_length=255)
     secret: str = Field(min_length=1)
+    project: Label | None = None
     domain: str | None = None
     port: int | None = Field(None, ge=1, le=65535)
     # use_https: True → HTTPS/5986, False → HTTP/5985
@@ -119,6 +120,7 @@ class CredentialUpdate(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=255)
     username: str | None = None
     secret: str | None = None
+    project: Label | None = None
     domain: str | None = None
     port: int | None = Field(None, ge=1, le=65535)
     use_https: bool | None = None
@@ -130,6 +132,7 @@ class CredentialOut(BaseModel):
     name: str
     type: str
     username: str
+    project: str | None = None
     domain: str | None
     port: int | None
     use_https: bool

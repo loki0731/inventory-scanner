@@ -11,7 +11,8 @@ async function request(path: string, options: RequestInit = {}): Promise<Respons
   if (options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  headers.set('Authorization', `Bearer ${token}`);
+  if (token && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${token}`);
+  headers.set('X-Inventory-Request', '1');
 
   const r = await fetch(API + path, { ...options, headers });
 

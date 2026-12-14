@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useAccess } from '../../auth/access';
 import { api } from '../../api/client';
 import { ScanTask } from '../../types';
 import { fmt } from '../../utils/format';
@@ -15,6 +16,7 @@ export function TaskList({ refresh, selectedId, onSelect, onChange }: {
   onSelect: (id?: number) => void;
   onChange: () => void;
 }) {
+  const canManage = useAccess('scans:manage');
   const [tasks, setTasks] = useState<ScanTask[]>([]);
   const [total, setTotal] = useState(0);
   const [offset, setOffset] = useState(0);
@@ -74,10 +76,10 @@ export function TaskList({ refresh, selectedId, onSelect, onChange }: {
                 onClick={() => onSelect(task.id === selectedId ? undefined : task.id)}>{task.name}</button></td>
               <td>{fmt(task.latest_run?.created_at)}</td>
               <td>{task.latest_run ? <RunTotals counts={task.latest_run.counts} /> : '—'}</td>
-              <td><div className="compact-actions">
+              <td>{canManage && <div className="compact-actions">
                 <button className="quiet-action" onClick={() => setEdit(task)}>Edit</button>
                 <button className="quiet-action danger-text" disabled={deleting !== undefined} onClick={() => remove(task)}>Delete</button>
-              </div></td>
+              </div>}</td>
             </tr>
           ))}
           {!tasks.length && <tr><td colSpan={4}><Empty text="No scan tasks" /></td></tr>}

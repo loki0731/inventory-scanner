@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { Credential } from '../types';
+import { useAccess } from '../auth/access';
 import { useReload } from '../hooks/useReload';
 import { CredentialModal } from '../components/credentials/CredentialModal';
 import { Badge } from '../components/common/Badge';
@@ -8,6 +9,7 @@ import { Empty } from '../components/common/Empty';
 import { fmt } from '../utils/format';
 
 export function Credentials() {
+  const canManage = useAccess('credentials:manage');
   const [rows, setRows] = useState<Credential[]>([]);
   const [modal, setModal] = useState(false);
   const [edit, setEdit] = useState<Credential | null>(null);
@@ -35,7 +37,7 @@ export function Credentials() {
           <h2>Credentials <em>{rows.length}</em></h2>
           <p>Encrypted connection secrets for remote collection.</p>
         </div>
-        <button className="primary" onClick={() => { setEdit(null); setModal(true); }}>＋ Add credential</button>
+        {canManage && <button className="primary" onClick={() => { setEdit(null); setModal(true); }}>＋ Add credential</button>}
       </div>
 
       {err && <div className="alert error">{err}</div>}
@@ -44,7 +46,7 @@ export function Credentials() {
         <div className="table-wrap">
           <table>
             <thead>
-              <tr><th>Name</th><th>Type</th><th>Username</th><th>Domain</th><th>Port / TLS</th><th>Last used</th><th></th></tr>
+              <tr><th>Name</th><th>Type</th><th>Username</th><th>Domain</th><th>Project</th><th>Port / TLS</th><th>Last used</th><th></th></tr>
             </thead>
             <tbody>
               {rows.map((c) => (
@@ -53,17 +55,18 @@ export function Credentials() {
                   <td><Badge text={c.type} /></td>
                   <td>{c.username}</td>
                   <td>{c.domain || '—'}</td>
+                  <td>{c.project || '—'}</td>
                   <td>{c.port || 'default'} {c.type === 'winrm_password' && <span className="muted">· {c.verify_tls ? 'TLS' : 'HTTP'}</span>}</td>
                   <td>{fmt(c.last_used_at)}</td>
                   <td>
-                    <div className="row-actions">
+                    {canManage && <div className="row-actions">
                       <button onClick={() => { setEdit(c); setModal(true); }}>Edit</button>
                       <button className="danger-text" onClick={() => remove(c)}>Delete</button>
-                    </div>
+                    </div>}
                   </td>
                 </tr>
               ))}
-              {!rows.length && <tr><td colSpan={7}><Empty text="No credentials configured" /></td></tr>}
+              {!rows.length && <tr><td colSpan={8}><Empty text="No credentials configured" /></td></tr>}
             </tbody>
           </table>
         </div>

@@ -3,6 +3,7 @@ import { api } from '../../api/client';
 import { Credential } from '../../types';
 import { Modal } from '../common/Modal';
 import { Field } from '../common/Field';
+import { ProjectSelect } from '../common/ProjectSelect';
 
 type FormState = {
   name: string;
@@ -20,6 +21,7 @@ export function CredentialModal({ credential, onClose, onSaved }: { credential: 
       ? { name: credential.name, type: credential.type, username: credential.username, domain: credential.domain || '', secret: '', port: credential.port ? String(credential.port) : '', verify_tls: credential.verify_tls }
       : { name: '', type: 'ssh_password', username: '', domain: '', secret: '', port: '', verify_tls: true }
   );
+  const [project, setProject] = useState(credential?.project ?? '');
   const [err, setErr] = useState('');
   const [showSecret, setShowSecret] = useState(false);
 
@@ -31,6 +33,7 @@ export function CredentialModal({ credential, onClose, onSaved }: { credential: 
         type: form.type,
         username: form.username,
         domain: form.domain || null,
+        project: project || null,
         port: form.port ? Number(form.port) : null,
         verify_tls: form.verify_tls,
         ...((!credential || form.secret) ? { secret: form.secret } : {}),
@@ -95,6 +98,7 @@ export function CredentialModal({ credential, onClose, onSaved }: { credential: 
           </div>
         </Field>
 
+        <ProjectSelect selected={project} onChange={setProject} />
         <Field label="Port">
           <input type="number" min="1" max="65535" value={form.port} onChange={(e) => setForm({ ...form, port: e.target.value })} />
         </Field>

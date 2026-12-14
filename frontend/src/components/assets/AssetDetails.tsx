@@ -1,3 +1,4 @@
+import { useAccess } from '../../auth/access';
 import { formatSchedule } from '../../utils/format';
 import { useEffect, useState } from 'react';
 import { api } from '../../api/client';
@@ -8,18 +9,19 @@ import { Empty } from '../common/Empty';
 import { Loader } from '../common/Loader';
 
 export function AssetDetails({ id, onClose }: { id: number; onClose: () => void }) {
+  const canInventory = useAccess('inventory:read');
   const [a, setA] = useState<Asset>();
   const [history, setHistory] = useState<InventoryHistoryEvent[]>([]);
 
   useEffect(() => {
     Promise.all([
       api<Asset>(`/assets/${id}`),
-      api<{ items: InventoryHistoryEvent[] }>(`/assets/${id}/inventory/history?limit=50`),
+      canInventory ? api<{ items: InventoryHistoryEvent[] }>(`/assets/${id}/inventory/history?limit=50`) : Promise.resolve({ items: [] }),
     ]).then(([x, h]) => {
       setA(x);
       setHistory(h.items);
     });
-  }, [id]);
+  }, [id, canInventory]);
 
   if (!a) return <Modal title="Asset details" onClose={onClose}><Loader /></Modal>;
 

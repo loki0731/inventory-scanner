@@ -8,15 +8,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.assets import queue_bulk_targets, validate_credentials
 from app.services.target_discovery import TargetDiscoveryError, TargetSelection, discover_targets, parse_targets
-from app.core.auth import require_api_token
+from app.core.auth import require_permission
 from app.db.database import get_session
 from app.db.models import Scan, ScanTask, ScanTaskRun, ScanTaskTarget, utcnow
-from app.schemas import BulkScanCreate
+from app.schemas import BulkScanCreate, Label
 from app.domain.task_credentials import task_credential_ids
 from app.services.audit import audit
 from app.services.catalogue_lock import lock_catalogue
 
-router = APIRouter(prefix="/api/v1/scan-tasks", dependencies=[Depends(require_api_token)])
+router = APIRouter(prefix="/api/v1/scan-tasks")
 
 ACTIVE = ("QUEUED", "RUNNING")
 effective_status = case(
@@ -29,6 +29,7 @@ class TaskConfiguration(BulkScanCreate):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
     credential_id: int | None = Field(default=None, gt=0)
     credential_ids: list[Annotated[int, Field(gt=0)]] | None = None
+    projects: list[Label] = Field(default_factory=list, max_length=1)
 
     def settings(self) -> dict:
         configuration = self.model_dump(mode="json", exclude={"name"})
@@ -115,7 +116,7 @@ async def start_run(db: AsyncSession, task: ScanTask, selection: TargetSelection
     return run_document(run, counts)
 
 
-@router.get("")
+@router.get("", dependencies=[Depends(require_permission("scans:read"))])
 async def list_tasks(db: Annotated[AsyncSession, Depends(get_session)],
                      limit: Annotated[int, Query(ge=1, le=100)] = 25,
                      offset: Annotated[int, Query(ge=0)] = 0):
@@ -129,7 +130,7 @@ async def list_tasks(db: Annotated[AsyncSession, Depends(get_session)],
             "total": await db.scalar(select(func.count()).select_from(ScanTask))}
 
 
-@router.post("", status_code=201)
+@router.post("", status_code=201, dependencies=[Depends(require_permission("scans:manage"))])
 async def create_task(data: TaskConfiguration, db: Annotated[AsyncSession, Depends(get_session)]):
     configuration = data.settings()
     ids = task_credential_ids(configuration)
@@ -148,7 +149,7 @@ async def create_task(data: TaskConfiguration, db: Annotated[AsyncSession, Depen
     return document
 
 
-@router.put("/{task_id}")
+@router.put("/{task_id}", dependencies=[Depends(require_permission("scans:manage"))])
 async def edit_task(task_id: int, data: TaskConfiguration, db: Annotated[AsyncSession, Depends(get_session)]):
     validated_targets(data.targets)
     await lock_catalogue(db)
@@ -162,7 +163,7 @@ async def edit_task(task_id: int, data: TaskConfiguration, db: Annotated[AsyncSe
     return document
 
 
-@router.delete("/{task_id}", status_code=204)
+@router.delete("/{task_id}", status_code=204, dependencies=[Depends(require_permission("scans:manage"))])
 async def delete_task(task_id: int, db: Annotated[AsyncSession, Depends(get_session)]) -> None:
     await lock_catalogue(db)
     task = await task_or_404(db, task_id, lock=True)
@@ -178,7 +179,7 @@ async def delete_task(task_id: int, db: Annotated[AsyncSession, Depends(get_sess
     await db.commit()
 
 
-@router.post("/{task_id}/runs", status_code=202)
+@router.post("/{task_id}/runs", status_code=202, dependencies=[Depends(require_permission("scans:manage"))])
 async def rerun_task(task_id: int, db: Annotated[AsyncSession, Depends(get_session)]):
     task = await task_or_404(db, task_id)
     configuration = task.configuration
@@ -198,7 +199,7 @@ async def rerun_task(task_id: int, db: Annotated[AsyncSession, Depends(get_sessi
     return run
 
 
-@router.get("/{task_id}/runs")
+@router.get("/{task_id}/runs", dependencies=[Depends(require_permission("scans:read"))])
 async def task_runs(task_id: int, db: Annotated[AsyncSession, Depends(get_session)],
                     limit: Annotated[int, Query(ge=1, le=100)] = 25,
                     offset: Annotated[int, Query(ge=0)] = 0):
@@ -226,12 +227,12 @@ async def run_details(db: AsyncSession, task_id: int, run_id: int) -> dict:
     return {**run_document(run, counts), "targets_results": targets}
 
 
-@router.get("/{task_id}/runs/{run_id}")
+@router.get("/{task_id}/runs/{run_id}", dependencies=[Depends(require_permission("scans:read"))])
 async def get_run(task_id: int, run_id: int, db: Annotated[AsyncSession, Depends(get_session)]):
     return await run_details(db, task_id, run_id)
 
 
-@router.get("/{task_id}/runs/{run_id}/log.txt", response_class=PlainTextResponse)
+@router.get("/{task_id}/runs/{run_id}/log.txt", response_class=PlainTextResponse, dependencies=[Depends(require_permission("scans:read"))])
 async def download_log(task_id: int, run_id: int, db: Annotated[AsyncSession, Depends(get_session)]):
     run = await run_details(db, task_id, run_id)
     return PlainTextResponse(
@@ -242,7 +243,7 @@ async def download_log(task_id: int, run_id: int, db: Annotated[AsyncSession, De
     )
 
 
-@router.get("/{task_id}/log.txt")
+@router.get("/{task_id}/log.txt", dependencies=[Depends(require_permission("scans:read"))])
 async def download_task_log(task_id: int, db: Annotated[AsyncSession, Depends(get_session)]):
     task = await task_or_404(db, task_id)
     title = " ".join(task.name.split())

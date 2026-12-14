@@ -5,16 +5,19 @@ import { Empty } from '../components/common/Empty';
 import { Field } from '../components/common/Field';
 import { Loader } from '../components/common/Loader';
 import { Modal } from '../components/common/Modal';
+import { useAccess } from '../auth/access';
 import { Assets } from './Assets';
 
 export function Projects() {
   const [params] = useSearchParams();
+  const canAssets = useAccess('assets:read');
   const project = params.get('project');
-  if (project !== null) return <Assets projectName={project} key={project} />;
+  if (project !== null) return canAssets ? <Assets projectName={project} key={project} /> : <Empty text="Asset access is required to view project hosts" />;
   return <ProjectIndex />;
 }
 
 function ProjectIndex() {
+  const canManage = useAccess('projects:manage');
   const navigate = useNavigate();
   const [data, setData] = useState<{ items: { name: string; count: number }[]; unassigned: number }>();
   const [search, setSearch] = useState('');
@@ -76,7 +79,7 @@ function ProjectIndex() {
     { name: '', count: data?.unassigned || 0 },
   ].filter((item) => (item.name || 'Unassigned').toLowerCase().includes(search.trim().toLowerCase()));
   return <>
-    <div className="page-head"><h2>Projects</h2><button className="primary" onClick={() => openEditor('')}>New project</button></div>
+    <div className="page-head"><h2>Projects</h2>{canManage && <button className="primary" onClick={() => openEditor('')}>New project</button>}</div>
     {editor === null && error && <div className="alert error" role="alert">{error}</div>}
     <section className="panel list-panel">
       <div className="list-toolbar"><h3>Project directory</h3>
@@ -87,7 +90,7 @@ function ProjectIndex() {
           <Link to={target(name)}>
             <strong>{name || 'Unassigned'}</strong><span>{count} {count === 1 ? 'host' : 'hosts'}</span><span aria-hidden="true">›</span>
           </Link>
-          {name && <div className="compact-actions">
+          {name && canManage && <div className="compact-actions">
             <button disabled={pending} onClick={() => openEditor(name)}>Edit</button>
             <button className="danger-text" disabled={pending} onClick={() => remove(name)}>Delete</button>
           </div>}

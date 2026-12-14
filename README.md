@@ -17,11 +17,10 @@ Copy the environment template if you are setting up the project for the first ti
 
 ```sh
 cp .env.example .env
-python3 -c 'import secrets; print("API_TOKEN=" + secrets.token_urlsafe(32))'
 python3 -c 'import base64, secrets; print("CREDENTIAL_ENCRYPTION_KEY=" + base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())'
 ```
 
-Set the two generated values in `.env`. Use `API_TOKEN` to sign in to the web interface or authenticate API requests with `Authorization: Bearer <API_TOKEN>`. The backend uses `CREDENTIAL_ENCRYPTION_KEY` to encrypt stored SSH and WinRM credentials. Keep the key available when restarting the scanner or restoring its database. [Security details](docs/security.md)
+Set the generated encryption key in `.env`. If an integration requires bearer authentication, set a separate random `API_TOKEN` and use `Authorization: Bearer <API_TOKEN>`. The backend uses `CREDENTIAL_ENCRYPTION_KEY` to encrypt stored SSH and WinRM credentials. Keep the key available when restarting the scanner or restoring its database. [Security details](docs/security.md)
 
 ```sh
 docker compose up --build -d
@@ -39,7 +38,7 @@ Compose starts PostgreSQL, the FastAPI backend, and the React interface served b
 
 ## Run your first scan
 
-1. Sign in to the web interface with your `API_TOKEN`.
+1. Set up the first administrator on the first visit, then sign in with that account.
 2. In **Credentials**, create an entry for your host. Use `ssh_password` or `ssh_private_key` for Linux, or `winrm_password` for Windows. For `ssh_private_key`, provide the contents of the private key.
 3. In **Assets**, add the host and select its credential. Start a scan from the asset list.
 4. In **Scans**, check the job status and collector results. Open **Inventory** to review the collected software and changes.
@@ -77,3 +76,13 @@ node --env-file=.env --test frontend/tests/export-nginx.test.mjs
 ```
 
 Set `INVENTORY_TEST_URL` if the web interface is available at an address other than `http://127.0.0.1:3000`.
+
+## Local accounts and roles
+
+On the first visit, **Set up administrator** asks for a password for the fixed `administrator` username. Complete setup before exposing the application to other users. Anyone who can reach an uninitialized instance can complete this one-time step. Setup signs you in and closes permanently after success. An upgraded installation with an active access administrator goes straight to the normal sign-in screen.
+
+Users can register from the sign-in screen, or an administrator can create their accounts under **Access management → Users → New user**. Under **Access management → Users**, assign a role and activate each account before its first sign-in. **Use API token** is shown after setup only when an API token is configured.
+
+The migration creates Administrator, Operator and Viewer roles. Use **Roles** to add or edit permissions by resource. A manage permission includes read access for that resource. Roles apply across the workspace, including all projects. The API token retains administrative access for integrations and recovery.
+
+Browser sign-ins use an HTTP-only session cookie and expire after eight hours. For HTTPS deployments, set `SESSION_COOKIE_SECURE=true` before starting Docker Compose so browsers send the session cookie only over HTTPS.

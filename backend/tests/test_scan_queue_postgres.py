@@ -742,3 +742,177 @@ async def test_subnet_discovery_queues_only_live_and_explicit_targets(postgres, 
                 ("192.0.2.1", "linux"), ("192.0.2.9", "linux"),
             ]
             assert all(row.pending_discovery for row in rows)
+
+
+async def test_credential_project_follows_rename_and_delete(postgres):
+    from app.api import credentials
+    from app.api.scan_tasks import TaskConfiguration
+    from app.schemas import CredentialCreate, CredentialUpdate, ProjectCreate
+    from pydantic import ValidationError
+
+    sessions, _, _ = postgres
+    async with sessions() as db:
+        await assets.create_project(ProjectCreate(name="Inventory"), db)
+        credential = await credentials.create_credential(CredentialCreate(
+            name="SSH inventory", type="ssh_password", username="scan",
+            secret="unused", project="Inventory",
+        ), db)
+        credential_id = credential.id
+        assert credential.project == "Inventory"
+        await assets.rename_project(ProjectCreate(name="Operations"), "Inventory", db)
+        await db.refresh(credential)
+        assert credential.project == "Operations"
+        edited = await credentials.update_credential(credential_id, CredentialUpdate(project=None), db)
+        assert edited.project is None
+        await credentials.update_credential(credential_id, CredentialUpdate(project="Operations"), db)
+        await assets.delete_project("Operations", db)
+        await db.refresh(credential)
+        assert credential.project is None
+
+    with pytest.raises(ValidationError):
+        TaskConfiguration(name="Too many projects", targets="192.0.2.1",
+                          platform="linux", projects=["Inventory", "Operations"])
+
+
+async def test_register_login_and_enforce_role_permissions(postgres, monkeypatch):
+    from app.db.database import get_session
+
+    sessions, _, _ = postgres
+    asset_id = await add_asset(sessions)
+
+    async def override_session():
+        async with sessions() as db:
+            yield db
+
+    monkeypatch.setitem(app.dependency_overrides, get_session, override_session)
+    transport = ASGITransport(app=app)
+    bearer = f"Bearer {settings.api_token.get_secret_value()}"
+    async with (
+        AsyncClient(transport=transport, base_url="http://test", headers={"Authorization": bearer}) as admin,
+        AsyncClient(transport=transport, base_url="http://test") as browser,
+    ):
+        base = "/api/v1"
+        auth = base + "/auth"
+        access = base + "/access"
+        password = "test password with spaces"
+        login = {"username": "New.Operator", "password": password}
+        assert (await browser.get(base + "/assets")).status_code == 401
+        invalid = await browser.post(auth + "/register", json={**login, "password": "too-short"})
+        assert invalid.status_code == 422 and "too-short" not in invalid.text
+        assert (await browser.post(auth + "/register", json=login)).status_code == 202
+        assert (await browser.post(auth + "/login", json=login)).status_code == 403
+        user = (await admin.get(access + "/users")).json()["items"][0]
+        assert user["username"] == "new.operator" and not user["enabled"] and user["role_id"] is None
+        assert password not in str(user) and "password_hash" not in user
+
+        role = await admin.post(access + "/roles", json={"name": "Asset reader", "permissions": ["assets:read"]})
+        assert role.status_code == 201, role.text
+        role_id = role.json()["id"]
+        assert (await admin.put(f"{access}/users/{user['id']}", json={
+            "enabled": True, "role_id": role_id,
+        })).status_code == 200
+        result = await browser.post(auth + "/login", json=login)
+        assert result.status_code == 204, result.text
+        assert "HttpOnly" in result.headers["set-cookie"] and "SameSite=strict" in result.headers["set-cookie"]
+        assert (await browser.get(auth + "/me")).json()["permissions"] == ["assets:read"]
+        assert (await browser.get(base + "/assets")).status_code == 200
+        assert (await browser.get(base + "/credentials")).status_code == 403
+        assert (await browser.get(base + "/assets/projects")).status_code == 403
+        assert (await browser.get(access + "/roles")).status_code == 403
+        assert (await browser.post(base + "/exports/inventory/preview", json={},
+                                   headers={"X-Inventory-Request": "1"})).status_code == 403
+
+        target = f"{base}/assets/{asset_id}"
+        write = {"description": "changed by account"}
+        csrf = {"X-Inventory-Request": "1"}
+        assert (await browser.put(target, json=write, headers=csrf)).status_code == 403
+        assert (await admin.put(f"{access}/roles/{role_id}", json={
+            "name": "Asset editor", "permissions": ["assets:manage"],
+        })).status_code == 200
+        assert (await browser.get(target)).status_code == 200
+        assert (await browser.put(target, json=write)).status_code == 403
+        assert (await browser.put(target, json=write, headers=csrf)).status_code == 200
+        assert (await browser.put(target, json={"projects": ["New project"]}, headers=csrf)).status_code == 403
+        assert (await browser.put(target, json={"enabled": True}, headers=csrf)).status_code == 403
+        saved_cookie = browser.cookies.get("inventory_session")
+        assert saved_cookie
+        assert (await browser.post(auth + "/logout", headers=csrf)).status_code == 204
+        browser.cookies.set("inventory_session", saved_cookie, path="/api/v1")
+        assert (await browser.get(target)).status_code == 401
+        browser.cookies.clear()
+        assert (await browser.post(auth + "/login", json=login)).status_code == 204
+        assert (await admin.put(f"{access}/users/{user['id']}", json={
+            "enabled": False, "role_id": role_id,
+        })).status_code == 200
+        assert (await browser.get(target)).status_code == 401
+
+
+async def test_administrator_setup_needs_no_token_and_is_atomic(postgres, monkeypatch):
+    from app.db.database import get_session
+    from app.db.models import UserAccount
+
+    sessions, _, _ = postgres
+
+    async def override_session():
+        async with sessions() as db:
+            yield db
+
+    monkeypatch.setitem(app.dependency_overrides, get_session, override_session)
+    transport = ASGITransport(app=app)
+    monkeypatch.setattr(settings, "api_token", None)
+    async with (
+        AsyncClient(transport=transport, base_url="http://test") as first,
+        AsyncClient(transport=transport, base_url="http://test") as second,
+    ):
+        setup = "/api/v1/auth/setup"
+        assert (await first.get(setup)).json() == {"required": True, "api_token_enabled": False}
+        password = "administrator password for test"
+        assert (await first.get("/api/v1/auth/me", headers={"Authorization": "Bearer "})).status_code == 401
+        assert (await first.post("/api/v1/auth/register", json={
+            "username": "Administrator", "password": password,
+        })).status_code == 422
+        assert (await first.post(setup, json={"username": "other", "password": password})).status_code == 422
+
+        inputs = [(first, password), (second, password + " second")]
+        responses = await asyncio.gather(*(
+            client.post(setup, json={"password": candidate})
+            for client, candidate in inputs
+        ))
+        assert sorted(response.status_code for response in responses) == [204, 409]
+        winner_index = next(i for i, response in enumerate(responses) if response.status_code == 204)
+        browser, winner_password = inputs[winner_index]
+        assert "HttpOnly" in responses[winner_index].headers["set-cookie"]
+        assert (await browser.get(setup)).json() == {"required": False, "api_token_enabled": False}
+        identity = (await browser.get("/api/v1/auth/me")).json()
+        assert identity["username"] == "administrator"
+        assert "access:manage" in identity["permissions"]
+        assert (await browser.get("/api/v1/access/users")).json()["total"] == 1
+        async with sessions() as db:
+            account = (await db.scalars(select(UserAccount))).one()
+            assert account.password_hash.startswith("scrypt$")
+            assert winner_password not in account.password_hash
+
+        assert (await browser.post("/api/v1/auth/logout", headers={"X-Inventory-Request": "1"})).status_code == 204
+        assert (await browser.post("/api/v1/auth/login", json={
+            "username": "administrator", "password": winner_password,
+        })).status_code == 204
+        assert (await browser.post(setup, json={"password": password})).status_code == 409
+
+        roles = (await browser.get("/api/v1/access/roles")).json()["items"]
+        viewer = next(role for role in roles if role["name"] == "Viewer")
+        headers = {"X-Inventory-Request": "1"}
+        data = {"username": "inventory.reader", "password": "another user password",
+                "enabled": True, "role_id": viewer["id"]}
+        create = "/api/v1/access/users"
+        assert (await browser.post(create, json={**data, "username": "administrator"}, headers=headers)).status_code == 422
+        created = await browser.post(create, json=data, headers=headers)
+        assert created.status_code == 201, created.text
+        assert created.json()["username"] == "inventory.reader"
+        assert "password_hash" not in created.json()
+
+        reader = second if browser is first else first
+        assert (await reader.post("/api/v1/auth/login", json={
+            "username": data["username"], "password": data["password"],
+        })).status_code == 204
+        assert (await reader.get("/api/v1/assets")).status_code == 200
+        assert (await reader.get(create)).status_code == 403

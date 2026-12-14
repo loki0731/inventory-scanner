@@ -2,6 +2,7 @@ import { ReactNode, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api, downloadExport } from '../api/client';
 import { Asset, InventoryHistoryEvent, InventoryPayload, Software, SoftwareObservation } from '../types';
+import { useAccess } from '../auth/access';
 import { AssetModal } from '../components/assets/AssetModal';
 import { Changes } from '../components/inventory/Changes';
 import { Badge } from '../components/common/Badge';
@@ -162,6 +163,8 @@ function Components({ payload }: { payload: InventoryPayload }) {
 
 export function Inventory() {
   const navigate = useNavigate();
+  const canManage = useAccess('assets:manage');
+  const canExport = useAccess('exports:read');
   const { assetId } = useParams();
   const [params] = useSearchParams();
   const project = params.get('project');
@@ -225,10 +228,10 @@ export function Inventory() {
         {host && <p>{host.asset.ip_address}{host.payload.asset?.os?.name ? ` · ${host.payload.asset.os.name}` : ''}</p>}
       </div>
       {host && <div className="actions">
-        <button onClick={() => setModal(true)}>Edit target</button>
-        <button className="danger-text" onClick={() => remove(host.asset)}>Delete asset</button>
-        <button onClick={() => downloadExport(host.asset.id, 'json').catch((e) => setError(e.message))}>Export JSON</button>
-        <button onClick={() => downloadExport(host.asset.id, 'csv').catch((e) => setError(e.message))}>Export CSV</button>
+        {canManage && <button onClick={() => setModal(true)}>Edit target</button>}
+        {canManage && <button className="danger-text" onClick={() => remove(host.asset)}>Delete asset</button>}
+        {canExport && <button onClick={() => downloadExport(host.asset.id, 'json').catch((e) => setError(e.message))}>Export JSON</button>}
+        {canExport && <button onClick={() => downloadExport(host.asset.id, 'csv').catch((e) => setError(e.message))}>Export CSV</button>}
       </div>}
     </div>
     {error && <div className="alert error" role="alert">{error}</div>}

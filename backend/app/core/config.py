@@ -5,7 +5,8 @@ class Settings(BaseSettings):
     app_name: str = "Independent Credentialed Asset Inventory Scanner"
     database_url: str = "postgresql+asyncpg://scanner:scanner@postgres:5432/inventory"
     inventory_export_max_bytes: int = Field(default=64 * 1024 * 1024, ge=1024)
-    api_token: SecretStr = Field(min_length=1)
+    api_token: SecretStr | None = None
+    session_cookie_secure: bool = False
     credential_encryption_key: SecretStr = Field(min_length=1)
     scanner_id: str = "scanner-01"
     scanner_version: str = "1.0.0"

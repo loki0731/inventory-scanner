@@ -1,6 +1,6 @@
 from __future__ import annotations
 from datetime import datetime, timezone
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, text
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 def utcnow(): return datetime.now(timezone.utc)
@@ -13,6 +13,9 @@ class Credential(Base):
     type: Mapped[str] = mapped_column(String(32), index=True)
     username: Mapped[str] = mapped_column(String(255))
     domain: Mapped[str | None] = mapped_column(String(255))
+    project: Mapped[str | None] = mapped_column(
+        String(100), ForeignKey("projects.name", onupdate="CASCADE", ondelete="SET NULL"), index=True
+    )
     encrypted_secret: Mapped[str] = mapped_column(Text)
     port: Mapped[int | None] = mapped_column(Integer)
     # use_https: использовать HTTPS (5986) или HTTP (5985)
@@ -186,3 +189,41 @@ class InventoryFeedEvent(Base):
     kind: Mapped[str] = mapped_column(String(32))
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     payload: Mapped[dict] = mapped_column(JSON)
+
+
+class AccessRole(Base):
+    __tablename__ = "access_roles"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(80), unique=True)
+    permissions: Mapped[list[str]] = mapped_column(JSON)
+
+
+class UserAccount(Base):
+    __tablename__ = "user_accounts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    username: Mapped[str] = mapped_column(String(64), unique=True)
+    password_hash: Mapped[str] = mapped_column(Text)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    role_id: Mapped[int | None] = mapped_column(ForeignKey("access_roles.id", ondelete="SET NULL"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class AccountSession(Base):
+    __tablename__ = "account_sessions"
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("user_accounts.id", ondelete="CASCADE"), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class AuthLimit(Base):
+    __tablename__ = "auth_limits"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    bucket: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    attempts: Mapped[int] = mapped_column(Integer)
+
+
+class AdministratorSetup(Base):
+    __tablename__ = "administrator_setup"
+    __table_args__ = (CheckConstraint("id = 1", name="ck_administrator_setup_singleton"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

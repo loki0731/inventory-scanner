@@ -5,7 +5,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth import require_api_token
+from app.core.auth import require_permission
 from app.db.database import get_session
 from app.db.models import Asset, Scan
 from app.schemas import Page, ScanOut
@@ -14,11 +14,10 @@ from app.services.scan_queue import cancel_scan
 
 router = APIRouter(
     prefix="/api/v1/scans",
-    dependencies=[Depends(require_api_token)],
 )
 
 
-@router.get("", response_model=Page[ScanOut])
+@router.get("", response_model=Page[ScanOut], dependencies=[Depends(require_permission("scans:read"))])
 async def scans(
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
@@ -67,7 +66,7 @@ async def scans(
     )
 
 
-@router.get("/log.txt")
+@router.get("/log.txt", dependencies=[Depends(require_permission("scans:read"))])
 async def download_scan_log(db: AsyncSession = Depends(get_session)):
     engine = db.bind
     newest_id = await db.scalar(select(func.max(Scan.id)))
@@ -100,7 +99,7 @@ async def download_scan_log(db: AsyncSession = Depends(get_session)):
     })
 
 
-@router.get("/{scan_id}", response_model=ScanOut)
+@router.get("/{scan_id}", response_model=ScanOut, dependencies=[Depends(require_permission("scans:read"))])
 async def get_scan(
     scan_id: int,
     db: AsyncSession = Depends(get_session),
@@ -116,7 +115,7 @@ async def get_scan(
     return ScanOut.model_validate(obj)
 
 
-@router.post("/{scan_id}/cancel", response_model=ScanOut)
+@router.post("/{scan_id}/cancel", response_model=ScanOut, dependencies=[Depends(require_permission("scans:manage"))])
 async def cancel(scan_id: int):
     scan, accepted = await cancel_scan(scan_id)
     if scan is None:

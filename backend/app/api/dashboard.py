@@ -1,12 +1,12 @@
 from fastapi import APIRouter,Depends
 from sqlalchemy import func,select
 from sqlalchemy.ext.asyncio import AsyncSession
-from app.core.auth import require_api_token
+from app.core.auth import require_permission
 from app.db.database import get_session
 from app.db.models import Asset,Scan,Software
 from app.schemas import DashboardOut
-router=APIRouter(prefix="/api/v1/dashboard",dependencies=[Depends(require_api_token)])
-@router.get("",response_model=DashboardOut)
+router=APIRouter(prefix="/api/v1/dashboard")
+@router.get("",response_model=DashboardOut, dependencies=[Depends(require_permission("dashboard:read"))])
 async def dashboard(db:AsyncSession=Depends(get_session)):
     visible = select(func.count()).select_from(Asset).where(Asset.pending_discovery.is_(False))
     failure = Asset.last_scan_status.in_(["AUTH_FAILED", "UNREACHABLE", "TIMEOUT", "FAILED", "CANCELLED"])

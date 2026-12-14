@@ -4,6 +4,7 @@ import { api } from '../api/client';
 import { Asset, Scan } from '../types';
 import { fmt, formatStatus, isCollectedScan, statusClass } from '../utils/format';
 import { Empty } from '../components/common/Empty';
+import { useAccess } from '../auth/access';
 import { Loader } from '../components/common/Loader';
 
 type DashboardData = {
@@ -15,6 +16,11 @@ type DashboardData = {
 
 export function Dashboard() {
   const navigate = useNavigate();
+  const canAssets = useAccess('assets:read');
+  const canScans = useAccess('scans:read');
+  const canExport = useAccess('exports:read');
+  const canInventory = useAccess('inventory:read');
+  const canCredentials = useAccess('credentials:manage');
   const [data, setData] = useState<DashboardData>();
   const [assets, setAssets] = useState<Asset[]>([]);
   const [scans, setScans] = useState<Scan[]>([]);
@@ -23,8 +29,8 @@ export function Dashboard() {
   useEffect(() => {
     Promise.all([
       api<DashboardData>('/dashboard'),
-      api<{ items: Asset[] }>('/assets?limit=8'),
-      api<{ items: Scan[] }>('/scans?limit=8&status_group=collected'),
+      canAssets ? api<{ items: Asset[] }>('/assets?limit=8') : Promise.resolve({ items: [] }),
+      canScans ? api<{ items: Scan[] }>('/scans?limit=8&status_group=collected') : Promise.resolve({ items: [] }),
     ])
       .then(([d, a, s]) => {
         setData(d);
@@ -32,7 +38,7 @@ export function Dashboard() {
         setScans(s.items.filter((scan) => isCollectedScan(scan.status)));
       })
       .catch((e) => setErr(e.message));
-  }, []);
+  }, [canAssets, canScans]);
 
   if (err) return <div className="alert error">{err}</div>;
   if (!data) return <Loader />;
@@ -52,8 +58,8 @@ export function Dashboard() {
           <p>Current state across registered assets.</p>
         </div>
         <div className="actions">
-          <button onClick={() => navigate('/export')}>Export JSON</button>
-          <button onClick={() => navigate('/assets')}>Manage assets →</button>
+          {canExport && <button onClick={() => navigate('/export')}>Export JSON</button>}
+          {canAssets && <button onClick={() => navigate('/assets')}>Manage assets →</button>}
         </div>
       </div>
 
@@ -74,7 +80,7 @@ export function Dashboard() {
               <h3>Recent scans</h3>
               <span>Latest inventory collection jobs</span>
             </div>
-            <button className="ghost" onClick={() => navigate('/scans')}>View all</button>
+            {canScans && <button className="ghost" onClick={() => navigate('/scans')}>View all</button>}
           </div>
           {scans.length ? (
             <div className="scan-list">
@@ -99,7 +105,7 @@ export function Dashboard() {
               <h3>Assets</h3>
               <span>Latest registered targets</span>
             </div>
-            <button className="ghost" onClick={() => navigate('/assets')}>View all</button>
+            {canAssets && <button className="ghost" onClick={() => navigate('/assets')}>View all</button>}
           </div>
           {assets.length ? (
             <div className="asset-list">
@@ -127,10 +133,10 @@ export function Dashboard() {
           <span>Common inventory operations</span>
         </div>
         <div className="quick-actions">
-          <button onClick={() => navigate('/assets')}>＋ Add or manage assets</button>
-          <button onClick={() => navigate('/credentials')}>＋ Create credential</button>
-          <button onClick={() => navigate('/scans')}>◷ Review scans</button>
-          <button onClick={() => navigate('/inventory')}>☷ Browse inventory</button>
+          {canAssets && <button onClick={() => navigate('/assets')}>＋ Add or manage assets</button>}
+          {canCredentials && <button onClick={() => navigate('/credentials')}>＋ Create credential</button>}
+          {canScans && <button onClick={() => navigate('/scans')}>◷ Review scans</button>}
+          {canInventory && <button onClick={() => navigate('/inventory')}>☷ Browse inventory</button>}
         </div>
       </section>
     </>

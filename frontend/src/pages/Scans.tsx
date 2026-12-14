@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, downloadScanLog } from '../api/client';
 import { Asset, Scan } from '../types';
+import { useAccess } from '../auth/access';
 import { useReload } from '../hooks/useReload';
 import { collectedScanStatuses, fmt, duration, formatSchedule, formatStatus, isCollectedScan, statusClass } from '../utils/format';
 import { Empty } from '../components/common/Empty';
@@ -13,6 +14,9 @@ import { TargetModal } from '../components/scans/TargetModal';
 const LIMIT = 25;
 
 export function Scans() {
+  const canScan = useAccess('scans:manage');
+  const canAssets = useAccess('assets:read');
+  const canManageAssets = useAccess('assets:manage') && canScan;
   const [tab, setTab] = useState<'tasks' | 'runs' | 'schedules'>('tasks');
   const [rows, setRows] = useState<Scan[]>([]);
   const [running, setRunning] = useState<Scan[]>([]);
@@ -118,10 +122,10 @@ export function Scans() {
         <h2>Scan Tasks</h2>
         <div className="actions">
           <button onClick={bump}>Refresh</button>
-          {tab !== 'schedules' ? <>
-            <button onClick={() => setModal('run')}>Run asset scan</button>
+          {tab !== 'schedules' ? canScan && <>
+            {canAssets && <button onClick={() => setModal('run')}>Run asset scan</button>}
             <button className="primary" onClick={() => setModal('bulk')}>New scan task</button>
-          </> : <button className="primary" onClick={() => { setEditSchedule(undefined); setModal('schedule'); }}>Add schedule</button>}
+          </> : canManageAssets && <button className="primary" onClick={() => { setEditSchedule(undefined); setModal('schedule'); }}>Add schedule</button>}
         </div>
       </div>
       {err && <div className="alert error" role="alert">{err} <button onClick={() => setErr('')}>Dismiss</button></div>}
@@ -131,7 +135,7 @@ export function Scans() {
           <div className="workspace-switch" aria-label="Task view">
             <button aria-pressed={tab === 'tasks'} onClick={() => switchTab('tasks')}>Tasks</button>
             <button aria-pressed={tab === 'runs'} onClick={() => switchTab('runs')}>Individual runs</button>
-            <button aria-pressed={tab === 'schedules'} onClick={() => switchTab('schedules')}>Schedules</button>
+            {canAssets && <button aria-pressed={tab === 'schedules'} onClick={() => switchTab('schedules')}>Schedules</button>}
           </div>
           {tab === 'runs' && <button onClick={() => downloadScanLog().catch((e) => setErr(e.message))}>Download scan log</button>}
           {tab === 'runs' && <select aria-label="Filter by status" value={status} onChange={(e) => { setStatus(e.target.value); setOffset(0); }}>
@@ -140,7 +144,7 @@ export function Scans() {
           </select>}
         </div>
         {tab === 'tasks' ? <TaskList key={taskListKey} refresh={reload} selectedId={selectedTask} onSelect={setSelectedTask} onChange={bump} /> : <>
-        {tab === 'runs' && running.length > 0 && <details className="active-scans">
+        {tab === 'runs' && canScan && running.length > 0 && <details className="active-scans">
           <summary>Active scans ({running.length})</summary>
           {running.map((scan) => <div key={scan.id}>
             <span>#{scan.id} · {scan.target_hostname || scan.target_ip || `Asset #${scan.asset_id}`}</span>
@@ -176,10 +180,10 @@ export function Scans() {
                     <td>{asset.projects.join(', ') || '—'}</td>
                     <td>{formatSchedule(asset.schedule)}</td>
                     <td><span className={statusClass(asset.enabled ? 'SUCCESS' : undefined)}>{asset.enabled ? 'Enabled' : 'Paused'}</span></td>
-                    <td><div className="compact-actions">
+                    <td>{canManageAssets && <div className="compact-actions">
                       <button onClick={() => { setEditSchedule(asset); setModal('schedule'); }}>Edit</button>
                       <button className="danger-text" onClick={() => removeSchedule(asset)}>Remove</button>
-                    </div></td>
+                    </div>}</td>
                   </tr>
                 ))}
                 {!schedules.length && <tr><td colSpan={5}><Empty text="No weekly schedules" /></td></tr>}

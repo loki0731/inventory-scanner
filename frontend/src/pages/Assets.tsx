@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api } from '../api/client';
 import { Asset } from '../types';
+import { useAccess } from '../auth/access';
 import { useReload } from '../hooks/useReload';
 import { AssetTable } from '../components/assets/AssetTable';
 import { AssetModal } from '../components/assets/AssetModal';
@@ -14,6 +15,9 @@ type Projects = { items: { name: string; count: number }[]; unassigned: number }
 
 export function Assets({ projectName }: { projectName?: string }) {
   const navigate = useNavigate();
+  const canProjects = useAccess('projects:read');
+  const canManage = useAccess('assets:manage');
+  const canInventory = useAccess('inventory:read');
   const { id } = useParams();
   const [rows, setRows] = useState<Asset[]>([]);
   const [total, setTotal] = useState(0);
@@ -29,13 +33,13 @@ export function Assets({ projectName }: { projectName?: string }) {
   const [reload, bump] = useReload();
 
   useEffect(() => {
-    if (projectName !== undefined) return;
+    if (projectName !== undefined || !canProjects) return;
     let current = true;
     api<Projects>('/assets/projects').then((data) => {
       if (current) setProjects(data);
     }).catch((error) => { if (current) setErr(error.message); });
     return () => { current = false; };
-  }, [projectName, reload]);
+  }, [canProjects, projectName, reload]);
 
   useEffect(() => {
     let current = true;
@@ -80,13 +84,13 @@ export function Assets({ projectName }: { projectName?: string }) {
         </div>
         <div className="actions">
           <button onClick={bump}>Refresh</button>
-          {projectName && <button onClick={() => setPicking(true)}>Assign existing host</button>}
-          <button className="primary" onClick={() => setModal(null)}>Add asset</button>
+          {canManage && projectName && <button onClick={() => setPicking(true)}>Assign existing host</button>}
+          {canManage && <button className="primary" onClick={() => setModal(null)}>Add asset</button>}
         </div>
       </div>
       {err && <div className="alert error" role="alert">{err}</div>}
-      <div className={projectName === undefined ? "asset-workspace" : undefined}>
-        {projectName === undefined && <section className="panel project-panel" aria-label="Projects">
+      <div className={projectName === undefined && canProjects ? "asset-workspace" : undefined}>
+        {projectName === undefined && canProjects && <section className="panel project-panel" aria-label="Projects">
           <h3>Projects</h3>
           <div className="project-list">
             <button type="button" aria-pressed={project === null} onClick={() => chooseProject(null)}>All assets</button>
@@ -108,7 +112,7 @@ export function Assets({ projectName }: { projectName?: string }) {
               onChange={(e) => { setSearch(e.target.value); setOffset(0); }} />
           </div>
           {loading ? <Loader /> : (
-            <AssetTable rows={rows} onEdit={setModal} onDelete={remove} onInventory={(a) => navigate(`/inventory/${a.id}${projectName === undefined ? '' : `?${new URLSearchParams({ project: projectName })}`}`)} />
+            <AssetTable rows={rows} onEdit={canManage ? setModal : undefined} onDelete={canManage ? remove : undefined} onInventory={(a) => canInventory ? navigate(`/inventory/${a.id}${projectName === undefined ? '' : `?${new URLSearchParams({ project: projectName })}`}`) : navigate(`/assets/${a.id}`)} />
           )}
           <Pagination offset={offset} limit={limit} total={total} onPage={setOffset}
             onLimit={(size) => { setLimit(size); setOffset(0); }} />

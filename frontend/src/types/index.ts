@@ -25,6 +25,7 @@ export type Credential = {
   name: string;
   type: string;
   username: string;
+  project?: string | null;
   domain?: string | null;
   port?: number | null;
   verify_tls: boolean;
