@@ -12,9 +12,9 @@ export function Sidebar({ onLogout }: { onLogout: () => void }) {
     <>
     <aside className="sidebar">
       <div className="brand">
-        <div className="brand-mark small">IS</div>
+        <div className="brand-mark small" aria-hidden="true">KI</div>
         <div>
-          <strong>Inventory Scanner</strong>
+          <strong>Kage Inventory</strong>
           <span>Asset inventory</span>
         </div>
       </div>

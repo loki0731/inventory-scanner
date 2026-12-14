@@ -7,7 +7,7 @@ export function Topbar() {
   return (
     <header className="topbar">
       <div>
-        <h1>{section?.title ?? 'Inventory Scanner'}</h1>
+        <h1>{section?.title ?? 'Kage Inventory'}</h1>
         <span>Independent credentialed asset inventory</span>
       </div>
       <div className="live"><i /> System connected</div>

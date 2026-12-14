@@ -84,7 +84,7 @@ export function Login({ onLogin }: { onLogin: (identity: Identity) => void }) {
   }
 
   if (!setupLoaded) return <div className="login-page"><section className="login-card">
-    <h1>Inventory Scanner</h1>
+    <h1>Kage Inventory</h1>
     {setupError ? <>
       <div className="alert error" role="alert">{setupError}</div>
       <button onClick={() => { setSetupError(''); setSetupCheck((value) => value + 1); }}>Retry</button>
@@ -93,9 +93,8 @@ export function Login({ onLogin }: { onLogin: (identity: Identity) => void }) {
 
   return <div className="login-page">
     <form className="login-card" onSubmit={submit}>
-      <div className="brand-mark">IS</div>
       <h1>{mode === 'setup' ? 'Set up administrator' : mode === 'register' ? 'Register' : 'Sign in'}</h1>
-      <p>Inventory Scanner</p>
+      <p>Kage Inventory</p>
       {mode === 'setup' && <p>Set the password for <strong>administrator</strong>.</p>}
       {mode === 'token' && <label>API token
         <input required autoFocus type="password" autoComplete="off" value={token} onChange={(e) => setBearer(e.target.value)} />

@@ -1,8 +1,8 @@
-# Inventory Scanner
+# Kage Inventory
 
 ![Inventory Scanner — Asset & Software Inventory](frontend/src/assets/backstage.png)
 
-Inventory Scanner collects hardware and software inventory from Linux hosts over SSH and Windows hosts over WinRM. Use the web interface to register hosts, run scans on demand or on a schedule, review changes, and export inventory for manual import into CVE-Monitor.
+Kage Inventory collects hardware and software inventory from Linux hosts over SSH and Windows hosts over WinRM. Use the web interface to register hosts, run scans on demand or on a schedule, review changes, and export inventory for manual import into CVE-Monitor.
 
 | Platform | Connection | Examples of collected data |
 | --- | --- | --- |
