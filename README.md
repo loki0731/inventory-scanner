@@ -1,5 +1,7 @@
 # Inventory Scanner
 
+![Inventory Scanner — Asset & Software Inventory](frontend/src/assets/backstage.png)
+
 Inventory Scanner collects hardware and software inventory from Linux hosts over SSH and Windows hosts over WinRM. Use the web interface to register hosts, run scans on demand or on a schedule, review changes, and export inventory for manual import into CVE-Monitor.
 
 | Platform | Connection | Examples of collected data |
@@ -79,9 +81,9 @@ Set `INVENTORY_TEST_URL` if the web interface is available at an address other t
 
 ## Local accounts and roles
 
-On the first visit, **Set up administrator** asks for a password for the fixed `administrator` username. Complete setup before exposing the application to other users. Anyone who can reach an uninitialized instance can complete this one-time step. Setup signs you in and closes permanently after success. An upgraded installation with an active access administrator goes straight to the normal sign-in screen.
+On the first visit, **Set up administrator** asks for a password and its confirmation for the fixed `administrator` username. Complete setup before exposing the application to other users. Anyone who can reach an uninitialized instance can complete this one-time step. Setup signs you in and closes permanently after success. An upgraded installation with an active access administrator goes straight to the normal sign-in screen.
 
-Users can register from the sign-in screen, or an administrator can create their accounts under **Access management → Users → New user**. Under **Access management → Users**, assign a role and activate each account before its first sign-in. **Use API token** is shown after setup only when an API token is configured.
+Users can register from the sign-in screen, or an administrator can create their accounts under **Access management → Users → New user**. All new user accounts require approval. Under **Access management → Users → Review access**, assign a role and select **Approve sign-in**. Signed-in users can change their password from the sidebar. **Use API token** is shown after setup only when an API token is configured.
 
 The migration creates Administrator, Operator and Viewer roles. Use **Roles** to add or edit permissions by resource. A manage permission includes read access for that resource. Roles apply across the workspace, including all projects. The API token retains administrative access for integrations and recovery.
 

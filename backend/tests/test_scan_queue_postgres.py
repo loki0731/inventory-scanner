@@ -797,12 +797,16 @@ async def test_register_login_and_enforce_role_permissions(postgres, monkeypatch
         password = "test password with spaces"
         login = {"username": "New.Operator", "password": password}
         assert (await browser.get(base + "/assets")).status_code == 401
-        invalid = await browser.post(auth + "/register", json={**login, "password": "too-short"})
+        invalid = await browser.post(auth + "/register", json={**login, "password": "too-short", "password_confirmation": "too-short"})
         assert invalid.status_code == 422 and "too-short" not in invalid.text
-        assert (await browser.post(auth + "/register", json=login)).status_code == 202
+        assert (await browser.post(auth + "/register", json={
+            **login, "password_confirmation": "mismatch",
+        })).status_code == 422
+        assert (await browser.post(auth + "/register", json={**login, "password_confirmation": password})).status_code == 202
         assert (await browser.post(auth + "/login", json=login)).status_code == 403
         user = (await admin.get(access + "/users")).json()["items"][0]
         assert user["username"] == "new.operator" and not user["enabled"] and user["role_id"] is None
+        assert user["approved_at"] is None
         assert password not in str(user) and "password_hash" not in user
 
         role = await admin.post(access + "/roles", json={"name": "Asset reader", "permissions": ["assets:read"]})
@@ -841,6 +845,21 @@ async def test_register_login_and_enforce_role_permissions(postgres, monkeypatch
         assert (await browser.get(target)).status_code == 401
         browser.cookies.clear()
         assert (await browser.post(auth + "/login", json=login)).status_code == 204
+        previous_session = browser.cookies.get("inventory_session")
+        new_password = "new password with spaces"
+        change = {"current_password": password, "password": new_password, "password_confirmation": new_password}
+        assert (await browser.post(auth + "/password", json={**change, "password_confirmation": "mismatch"},
+                                   headers=csrf)).status_code == 422
+        assert (await browser.post(auth + "/password", json={**change, "current_password": "wrong"},
+                                   headers=csrf)).status_code == 403
+        assert (await browser.post(auth + "/password", json=change, headers=csrf)).status_code == 204
+        assert browser.cookies.get("inventory_session") != previous_session
+        async with AsyncClient(transport=transport, base_url="http://test") as other:
+            other.cookies.set("inventory_session", previous_session, path="/api/v1")
+            assert (await other.get(target)).status_code == 401
+            other.cookies.clear()
+            assert (await other.post(auth + "/login", json=login)).status_code == 401
+            assert (await other.post(auth + "/login", json={**login, "password": new_password})).status_code == 204
         assert (await admin.put(f"{access}/users/{user['id']}", json={
             "enabled": False, "role_id": role_id,
         })).status_code == 200
@@ -869,13 +888,16 @@ async def test_administrator_setup_needs_no_token_and_is_atomic(postgres, monkey
         password = "administrator password for test"
         assert (await first.get("/api/v1/auth/me", headers={"Authorization": "Bearer "})).status_code == 401
         assert (await first.post("/api/v1/auth/register", json={
-            "username": "Administrator", "password": password,
+            "username": "Administrator", "password": password, "password_confirmation": password,
         })).status_code == 422
-        assert (await first.post(setup, json={"username": "other", "password": password})).status_code == 422
+        assert (await first.post(setup, json={"username": "other", "password": password, "password_confirmation": password})).status_code == 422
+
+        assert (await first.post(setup, json={"password": password})).status_code == 422
+        assert (await first.post(setup, json={"password": password, "password_confirmation": "mismatch"})).status_code == 422
 
         inputs = [(first, password), (second, password + " second")]
         responses = await asyncio.gather(*(
-            client.post(setup, json={"password": candidate})
+            client.post(setup, json={"password": candidate, "password_confirmation": candidate})
             for client, candidate in inputs
         ))
         assert sorted(response.status_code for response in responses) == [204, 409]
@@ -896,13 +918,13 @@ async def test_administrator_setup_needs_no_token_and_is_atomic(postgres, monkey
         assert (await browser.post("/api/v1/auth/login", json={
             "username": "administrator", "password": winner_password,
         })).status_code == 204
-        assert (await browser.post(setup, json={"password": password})).status_code == 409
+        assert (await browser.post(setup, json={"password": password, "password_confirmation": password})).status_code == 409
 
         roles = (await browser.get("/api/v1/access/roles")).json()["items"]
         viewer = next(role for role in roles if role["name"] == "Viewer")
         headers = {"X-Inventory-Request": "1"}
         data = {"username": "inventory.reader", "password": "another user password",
-                "enabled": True, "role_id": viewer["id"]}
+                "enabled": True, "role_id": viewer["id"], "password_confirmation": "another user password"}
         create = "/api/v1/access/users"
         assert (await browser.post(create, json={**data, "username": "administrator"}, headers=headers)).status_code == 422
         created = await browser.post(create, json=data, headers=headers)
@@ -910,9 +932,15 @@ async def test_administrator_setup_needs_no_token_and_is_atomic(postgres, monkey
         assert created.json()["username"] == "inventory.reader"
         assert "password_hash" not in created.json()
 
+        assert created.json()["approved_at"] is None and not created.json()["enabled"]
         reader = second if browser is first else first
-        assert (await reader.post("/api/v1/auth/login", json={
-            "username": data["username"], "password": data["password"],
-        })).status_code == 204
+        credentials = {"username": data["username"], "password": data["password"]}
+        assert (await reader.post("/api/v1/auth/login", json=credentials)).status_code == 403
+        assert (await reader.get("/api/v1/assets")).status_code == 401
+        approved = await browser.put(f"{create}/{created.json()['id']}", headers=headers, json={
+            "enabled": True, "role_id": viewer["id"],
+        })
+        assert approved.status_code == 200 and approved.json()["approved_at"]
+        assert (await reader.post("/api/v1/auth/login", json=credentials)).status_code == 204
         assert (await reader.get("/api/v1/assets")).status_code == 200
         assert (await reader.get(create)).status_code == 403

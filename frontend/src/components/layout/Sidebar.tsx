@@ -1,11 +1,15 @@
 import { NavLink } from 'react-router-dom';
 
-import { useContext } from 'react';
+import { useContext, useState } from 'react';
+import { ChangePassword } from '../credentials/ChangePassword';
 import { AccessContext, allows, sections } from '../../auth/access';
 
 export function Sidebar({ onLogout }: { onLogout: () => void }) {
   const identity = useContext(AccessContext);
+  const [changingPassword, setChangingPassword] = useState(false);
+  const [passwordChanged, setPasswordChanged] = useState(false);
   return (
+    <>
     <aside className="sidebar">
       <div className="brand">
         <div className="brand-mark small">IS</div>
@@ -26,8 +30,16 @@ export function Sidebar({ onLogout }: { onLogout: () => void }) {
         <div className="secure">
           <span>●</span> {identity?.username}
         </div>
+        {identity?.user_id != null && <button className="logout" title="Change password" aria-label="Change password"
+          onClick={() => { setPasswordChanged(false); setChangingPassword(true); }}>
+          <span aria-hidden="true">⚿</span> <span className="nav-label">Change password</span>
+        </button>}
+        {passwordChanged && <small role="status">Password changed.</small>}
         <button className="logout" title="Sign out" aria-label="Sign out" onClick={onLogout}><span aria-hidden="true">↪</span> <span className="nav-label">Sign out</span></button>
       </div>
     </aside>
+    {changingPassword && <ChangePassword onClose={() => setChangingPassword(false)}
+      onSaved={() => { setChangingPassword(false); setPasswordChanged(true); }} />}
+    </>
   );
 }

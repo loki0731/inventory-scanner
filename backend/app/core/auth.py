@@ -64,7 +64,8 @@ async def current_principal(request: Request, db: AsyncSession = Depends(get_ses
         .join(AccountSession, AccountSession.user_id == UserAccount.id)
         .outerjoin(AccessRole, AccessRole.id == UserAccount.role_id)
         .where(AccountSession.token_hash == token_digest(token),
-               AccountSession.expires_at > utcnow(), UserAccount.enabled.is_(True))
+               AccountSession.expires_at > utcnow(), UserAccount.enabled.is_(True),
+               UserAccount.approved_at.is_not(None))
     )).one_or_none()
     if row is None:
         raise HTTPException(401, "Authentication required")

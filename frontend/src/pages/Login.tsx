@@ -1,11 +1,14 @@
 import { FormEvent, useEffect, useState } from 'react';
 import { api, setToken, clearToken } from '../api/client';
 import { Identity } from '../auth/access';
+import backstage from '../assets/backstage.png';
+import { PasswordPair } from '../components/common/PasswordPair';
 
 export function Login({ onLogin }: { onLogin: (identity: Identity) => void }) {
   const [mode, setMode] = useState<'setup' | 'login' | 'register' | 'token'>('login');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmation, setConfirmation] = useState('');
   const [setupCheck, setSetupCheck] = useState<number>(0);
   const [setupLoaded, setSetupLoaded] = useState(false);
   const [apiTokenEnabled, setApiTokenEnabled] = useState(false);
@@ -30,6 +33,7 @@ export function Login({ onLogin }: { onLogin: (identity: Identity) => void }) {
   function switchMode(next: typeof mode) {
     setMode(next);
     setPassword('');
+    setConfirmation('');
     setBearer('');
     setError('');
     setNotice('');
@@ -37,6 +41,10 @@ export function Login({ onLogin }: { onLogin: (identity: Identity) => void }) {
 
   async function submit(event: FormEvent) {
     event.preventDefault();
+    if ((mode === 'setup' || mode === 'register') && password !== confirmation) {
+      setError('Passwords do not match.');
+      return;
+    }
     setPending(true);
     setError('');
     setNotice('');
@@ -47,7 +55,9 @@ export function Login({ onLogin }: { onLogin: (identity: Identity) => void }) {
       } else {
         const result = await api<{ message: string } | null>(`/auth/${mode}`, {
           method: 'POST',
-          body: JSON.stringify(mode === 'setup' ? { password } : { username, password }),
+          body: JSON.stringify(mode === 'setup' ? { password, password_confirmation: confirmation }
+            : mode === 'register' ? { username, password, password_confirmation: confirmation }
+            : { username, password }),
         });
         if (mode === 'register') {
           switchMode('login');
@@ -74,7 +84,9 @@ export function Login({ onLogin }: { onLogin: (identity: Identity) => void }) {
     }
   }
 
-  if (!setupLoaded) return <div className="login-page"><section className="login-card">
+  const artwork = <img className="login-art" src={backstage} width={1774} height={887}
+    alt="Inventory Scanner — Asset & Software Inventory" />;
+  if (!setupLoaded) return <div className="login-page">{artwork}<section className="login-card">
     <h1>Inventory Scanner</h1>
     {setupError ? <>
       <div className="alert error" role="alert">{setupError}</div>
@@ -83,6 +95,7 @@ export function Login({ onLogin }: { onLogin: (identity: Identity) => void }) {
   </section></div>;
 
   return <div className="login-page">
+    {artwork}
     <form className="login-card" onSubmit={submit}>
       <div className="brand-mark">IS</div>
       <h1>{mode === 'setup' ? 'Set up administrator' : mode === 'register' ? 'Register' : 'Sign in'}</h1>
@@ -96,12 +109,11 @@ export function Login({ onLogin }: { onLogin: (identity: Identity) => void }) {
           <input required autoFocus minLength={3} maxLength={64} pattern="[a-zA-Z0-9_.\-]+" autoComplete="username"
             value={username} onChange={(e) => setUsername(e.target.value)} />
         </label>}
-        <label>Password
-          <input required type="password" minLength={mode === 'register' || mode === 'setup' ? 12 : 1} maxLength={256}
-            autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+        {mode === 'login' ? <label>Password
+          <input required type="password" maxLength={256} autoComplete="current-password"
             value={password} onChange={(e) => setPassword(e.target.value)} />
-        </label>
-
+        </label> : <PasswordPair password={password} confirmation={confirmation}
+          onPassword={setPassword} onConfirmation={setConfirmation} />}
       </>}
       {notice && <div className="task-notice" role="status">{notice}</div>}
       {error && <div className="alert error" role="alert">{error}</div>}

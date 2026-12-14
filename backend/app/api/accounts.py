@@ -3,7 +3,7 @@ import secrets
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, field_validator, model_validator
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,18 +25,35 @@ SESSION_SECONDS = 8 * 60 * 60
 INITIAL_ADMIN_USERNAME = "administrator"
 
 
+Username = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=64, pattern=r"^[a-zA-Z0-9_.-]+$")]
+
+
 class LoginData(BaseModel):
-    username: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=64, pattern=r"^[a-zA-Z0-9_.-]+$")]
+    username: Username
     password: SecretStr = Field(min_length=1, max_length=256)
 
 
-class Registration(LoginData):
+class PasswordPair(BaseModel):
     password: SecretStr = Field(min_length=12, max_length=256)
+    password_confirmation: SecretStr = Field(min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def passwords_match(self):
+        if self.password.get_secret_value() != self.password_confirmation.get_secret_value():
+            raise ValueError("Passwords do not match")
+        return self
 
 
-class SetupPassword(BaseModel):
+class Registration(PasswordPair):
+    username: Username
+
+
+class SetupPassword(PasswordPair):
     model_config = ConfigDict(extra="forbid")
-    password: SecretStr = Field(min_length=12, max_length=256)
+
+
+class PasswordChange(PasswordPair):
+    current_password: SecretStr = Field(min_length=1, max_length=256)
 
 
 class RoleSettings(BaseModel):
@@ -56,8 +73,8 @@ class UserAccess(BaseModel):
     enabled: bool
 
 
-class UserCreation(Registration, UserAccess):
-    pass
+class UserCreation(Registration):
+    role_id: int | None = Field(default=None, gt=0)
 
 
 def regular_username(value: str) -> str:
@@ -101,7 +118,7 @@ async def register(data: Registration, request: Request, db: DB):
     if user_id is not None:
         await audit(db, "user.registered", "user", user_id)
     await db.commit()
-    return {"message": "Registration submitted. An administrator must activate the account and assign a role."}
+    return {"message": "Registration submitted. An administrator must approve your account before you can sign in."}
 
 
 @auth_router.post("/login", status_code=204)
@@ -109,12 +126,17 @@ async def login(data: LoginData, request: Request, response: Response, db: DB):
     username = data.username.lower()
     await rate_limit(db, {f"login:account:{username}": 10, f"login:ip:{client_address(request)}": 120})
     user = await db.scalar(select(UserAccount).where(UserAccount.username == username))
-    valid = await run_in_threadpool(verify_password, data.password.get_secret_value(), user.password_hash if user else None)
+    verified_hash = user.password_hash if user else None
+    valid = await run_in_threadpool(verify_password, data.password.get_secret_value(), verified_hash)
     if not valid or user is None:
         raise HTTPException(401, "Invalid username or password")
     user = await db.get(UserAccount, user.id, with_for_update=True, populate_existing=True)
-    if user is None or not user.enabled or user.role_id is None:
-        raise HTTPException(403, "Account is waiting for activation and role assignment")
+    if user is None or user.password_hash != verified_hash:
+        raise HTTPException(401, "Invalid username or password")
+    if user.approved_at is None:
+        raise HTTPException(403, "Account is waiting for administrator approval")
+    if not user.enabled or user.role_id is None:
+        raise HTTPException(403, "Account access is disabled")
     await audit(db, "user.signed_in", "user", user.id)
     await start_session(request, response, db, user.id)
 
@@ -162,11 +184,13 @@ async def set_up_administrator(data: SetupPassword, request: Request, response: 
         await db.flush()
 
     password_hash = await run_in_threadpool(hash_password, data.password.get_secret_value())
+    approved_at = utcnow()
     user_id = await db.scalar(
-        insert(UserAccount).values(username=INITIAL_ADMIN_USERNAME, password_hash=password_hash, enabled=True)
+        insert(UserAccount).values(username=INITIAL_ADMIN_USERNAME, password_hash=password_hash,
+                                   enabled=True, approved_at=approved_at)
         .on_conflict_do_update(
             index_elements=[UserAccount.username],
-            set_={"password_hash": password_hash, "enabled": True},
+            set_={"password_hash": password_hash, "enabled": True, "approved_at": approved_at},
             where=UserAccount.enabled.is_(False) & UserAccount.role_id.is_(None),
         ).returning(UserAccount.id)
     )
@@ -183,6 +207,32 @@ async def set_up_administrator(data: SetupPassword, request: Request, response: 
 async def me(principal: CURRENT, response: Response):
     response.headers["Cache-Control"] = "no-store"
     return {"username": principal.username, "permissions": sorted(principal.permissions), "user_id": principal.user_id}
+
+
+@auth_router.post("/password", status_code=204)
+async def change_password(data: PasswordChange, request: Request, response: Response, db: DB, principal: CURRENT):
+    if principal.user_id is None:
+        raise HTTPException(403, "Sign in with a user account to change its password")
+    await rate_limit(db, {f"password:account:{principal.user_id}": 10})
+    original_hash = await db.scalar(select(UserAccount.password_hash).where(UserAccount.id == principal.user_id))
+    # Release the read transaction before doing password work.
+    await db.rollback()
+    valid = await run_in_threadpool(verify_password, data.current_password.get_secret_value(), original_hash)
+    if not valid:
+        raise HTTPException(403, "Current password is incorrect")
+    new_hash = await run_in_threadpool(hash_password, data.password.get_secret_value())
+    user = await db.get(UserAccount, principal.user_id, with_for_update=True)
+    token = request.cookies.get(SESSION_COOKIE, "")
+    session = await db.get(AccountSession, token_digest(token))
+    if (user is None or not user.enabled or user.approved_at is None or user.role_id is None
+            or session is None or session.user_id != principal.user_id or session.expires_at <= utcnow()):
+        raise HTTPException(401, "Authentication required")
+    if user.password_hash != original_hash:
+        raise HTTPException(409, "Password changed during this request")
+    user.password_hash = new_hash
+    await db.execute(delete(AccountSession).where(AccountSession.user_id == user.id))
+    await audit(db, "user.password_changed", "user", user.id)
+    await start_session(request, response, db, user.id)
 
 
 @auth_router.post("/logout", status_code=204)
@@ -250,7 +300,7 @@ async def delete_role(role_id: int, db: DB, actor: CURRENT):
 
 def user_view(user: UserAccount) -> dict:
     return {"id": user.id, "username": user.username, "enabled": user.enabled,
-            "role_id": user.role_id, "created_at": user.created_at}
+            "role_id": user.role_id, "created_at": user.created_at, "approved_at": user.approved_at}
 
 
 @access_router.get("/users")
@@ -261,21 +311,21 @@ async def users(db: DB, limit: Annotated[int, Query(ge=1, le=100)] = 25,
     return {"items": [user_view(user) for user in items], "total": total}
 
 
-async def validate_user_access(db: AsyncSession, data: UserAccess) -> None:
-    if data.role_id is not None and await db.get(AccessRole, data.role_id, with_for_update={"read": True}) is None:
+async def validate_user_access(db: AsyncSession, role_id: int | None, enabled: bool = False) -> None:
+    if role_id is not None and await db.get(AccessRole, role_id, with_for_update={"read": True}) is None:
         raise HTTPException(422, "Role not found")
-    if data.enabled and data.role_id is None:
+    if enabled and role_id is None:
         raise HTTPException(422, "Assign a role before activating the account")
 
 
 @access_router.post("/users", status_code=201)
 async def create_user(data: UserCreation, db: DB, actor: CURRENT):
     username = regular_username(data.username)
-    await validate_user_access(db, data)
+    await validate_user_access(db, data.role_id)
     password_hash = await run_in_threadpool(hash_password, data.password.get_secret_value())
     user = (await db.execute(
         insert(UserAccount).values(username=username, password_hash=password_hash,
-                                   enabled=data.enabled, role_id=data.role_id)
+                                   enabled=False, role_id=data.role_id)
         .on_conflict_do_nothing(index_elements=[UserAccount.username]).returning(UserAccount)
     )).scalar_one_or_none()
     if user is None:
@@ -288,16 +338,19 @@ async def create_user(data: UserCreation, db: DB, actor: CURRENT):
 
 @access_router.put("/users/{user_id}")
 async def assign_access(user_id: int, data: UserAccess, db: DB, actor: CURRENT):
-    await validate_user_access(db, data)
+    await validate_user_access(db, data.role_id, data.enabled)
     user = await db.get(UserAccount, user_id, with_for_update=True)
     if user is None:
         raise HTTPException(404, "User not found")
     user.role_id = data.role_id
     user.enabled = data.enabled
+    approved = user.enabled and user.approved_at is None
+    if approved:
+        user.approved_at = utcnow()
     if not user.enabled:
         await db.execute(delete(AccountSession).where(AccountSession.user_id == user_id))
     result = user_view(user)
-    await audit(db, "user.access_updated", "user", user_id,
+    await audit(db, "user.approved" if approved else "user.access_updated", "user", user_id,
                 details={"actor": actor.username, "role_id": data.role_id, "enabled": data.enabled})
     await db.commit()
     return result

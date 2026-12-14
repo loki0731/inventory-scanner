@@ -4,10 +4,11 @@ import { Empty } from '../components/common/Empty';
 import { Field } from '../components/common/Field';
 import { Modal } from '../components/common/Modal';
 import { Pagination } from '../components/common/Pagination';
+import { PasswordPair } from '../components/common/PasswordPair';
 import { useReload } from '../hooks/useReload';
 
 type Role = { id: number; name: string; permissions: string[] };
-type User = { id: number; username: string; enabled: boolean; role_id: number | null };
+type User = { id: number; username: string; enabled: boolean; role_id: number | null; approved_at: string | null };
 const LIMIT = 25;
 
 const labels: Record<string, string> = {
@@ -72,8 +73,8 @@ export function Access() {
           <thead><tr><th>Username</th><th>Role</th><th>Status</th><th aria-label="Actions" /></tr></thead>
           <tbody>{users.map((user) => <tr key={user.id}>
             <td>{user.username}</td><td>{roles.find((role) => role.id === user.role_id)?.name ?? 'Unassigned'}</td>
-            <td>{user.enabled && user.role_id ? 'Active' : 'Inactive'}</td>
-            <td><button onClick={() => setUserEditor(user)}>Edit access</button></td>
+            <td>{!user.approved_at ? 'Pending approval' : user.enabled && user.role_id ? 'Active' : 'Inactive'}</td>
+            <td><button onClick={() => setUserEditor(user)}>{user.approved_at ? 'Edit access' : 'Review access'}</button></td>
           </tr>)}
           {!users.length && <tr><td colSpan={4}><Empty text="No registered users" /></td></tr>}
           </tbody>
@@ -125,18 +126,24 @@ function UserEditor({ user, roles, onSaved, onClose }: {
 }) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmation, setConfirmation] = useState('');
   const [roleId, setRoleId] = useState<number | null>(user?.role_id ?? null);
   const [enabled, setEnabled] = useState(Boolean(user?.enabled && user.role_id));
   return <AccessForm title={user ? `Access for ${user.username}` : 'New user'} onClose={onClose} onSaved={onSaved}
-    save={() => api(user ? `/access/users/${user.id}` : '/access/users', {
-      method: user ? 'PUT' : 'POST',
-      body: JSON.stringify({ role_id: roleId, enabled, ...(!user ? { username, password } : {}) }),
-    })}>
+    save={() => {
+      if (!user && password !== confirmation) throw new Error('Passwords do not match.');
+      return api(user ? `/access/users/${user.id}` : '/access/users', {
+        method: user ? 'PUT' : 'POST',
+        body: JSON.stringify(user ? { role_id: roleId, enabled } : {
+          username, password, password_confirmation: confirmation, role_id: roleId,
+        }),
+      });
+    }}>
     {!user && <>
       <Field label="Username" full><input required minLength={3} maxLength={64} autoComplete="off"
         value={username} onChange={(e) => setUsername(e.target.value)} /></Field>
-      <Field label="Password" full><input required type="password" minLength={12} maxLength={256} autoComplete="new-password"
-        value={password} onChange={(e) => setPassword(e.target.value)} /></Field>
+      <PasswordPair password={password} confirmation={confirmation}
+        onPassword={setPassword} onConfirmation={setConfirmation} full />
     </>}
     <Field label="Role" full><select value={roleId ?? ''} onChange={(e) => {
       setRoleId(e.target.value ? Number(e.target.value) : null);
@@ -145,8 +152,10 @@ function UserEditor({ user, roles, onSaved, onClose }: {
       <option value="">Unassigned</option>
       {roles.map((role) => <option value={role.id} key={role.id}>{role.name}</option>)}
     </select></Field>
-    <label className="check full"><input type="checkbox" disabled={roleId === null}
-      checked={enabled} onChange={(e) => setEnabled(e.target.checked)} /> Account active</label>
+    {user ? <label className="check full"><input type="checkbox" disabled={roleId === null}
+      checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
+      {user.approved_at ? 'Account active' : 'Approve sign-in'}
+    </label> : <p className="full muted">The account will need approval before its first sign-in.</p>}
   </AccessForm>;
 }
 
