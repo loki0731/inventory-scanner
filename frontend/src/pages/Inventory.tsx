@@ -27,7 +27,13 @@ function HostOverview({ asset, payload }: Pick<HostData, 'asset' | 'payload'>) {
   const interfaces = payload.network?.interfaces || [];
   const memory = payload.system?.ram_bytes;
   const collectedStatus = payload.scan?.status;
-  const coverage = Object.entries(payload.coverage || {});
+  const collectedSource = (status: string) => ['SUCCESS', 'PARTIAL', 'EMPTY'].includes(status);
+  const coverage = Object.entries(payload.coverage || {})
+    .filter(([, info]) => collectedSource(info.status))
+    .map(([source, info]) => [source, {
+      ...info, paths: info.paths?.filter((path) => collectedSource(path.status)),
+    }] as const);
+
   return <>
     <div className="host-grid">
       <Facts title="Host identity" rows={[
@@ -63,11 +69,10 @@ function HostOverview({ asset, payload }: Pick<HostData, 'asset' | 'payload'>) {
           info.duration_ms == null ? null : info.duration_ms + ' ms',
           <div className="primary-cell">
             {info.scope && <span>{info.scope}</span>}
-            {info.reason && <span>{info.reason}</span>}
             {info.observations != null && <span>{info.observations} software observations</span>}
             {info.paths?.length ? <details><summary>Checked paths ({info.paths.length})</summary>
               <ul>{info.paths.map((path, index) => <li key={index}><code>{path.path}</code> · {formatStatus(path.status)}
-                {' · '}{path.entries ?? 0} files · {path.errors ?? 0} errors</li>)}</ul>
+                {' · '}{path.entries ?? 0} files</li>)}</ul>
             </details> : null}
           </div>,
         ])}

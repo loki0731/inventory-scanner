@@ -188,6 +188,7 @@ export type ScanTask = ScanTaskSettings & {
   id: number;
   created_at: string;
   latest_run?: ScanTaskRun | null;
+  latest_collected_run?: ScanTaskRun | null;
 };
 
 export type ConnectionCheck = {

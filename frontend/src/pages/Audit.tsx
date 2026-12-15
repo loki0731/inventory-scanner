@@ -9,7 +9,9 @@ export function Audit() {
   const [err, setErr] = useState('');
 
   useEffect(() => {
-    api<AuditEvent[]>('/audit?limit=500').then(setRows).catch((e) => setErr(e.message));
+    api<AuditEvent[]>('/audit?limit=500').then((events) => setRows(events.filter((event) =>
+      event.resource_type !== 'scan' || event.outcome !== 'failure'
+    ))).catch((e) => setErr(e.message));
   }, []);
 
   return (

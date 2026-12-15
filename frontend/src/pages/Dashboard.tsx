@@ -13,8 +13,6 @@ type DashboardData = {
   discovery_candidates: number;
   partial_assets: number;
   stale_assets: number;
-  failed_assets: number;
-  failures_by_status: Record<string, number>;
   never_scanned: number;
   total_software: number;
 };
@@ -53,9 +51,7 @@ export function Dashboard() {
     ['Candidates', data.discovery_candidates, 'Awaiting verified inventory', ''],
     ['Current complete', data.healthy_assets, 'Verified scan coverage', 'good'],
     ['Current partial', data.partial_assets, 'Incomplete scan coverage', 'warn'],
-    ['Stale inventory', data.stale_assets, 'Expired or latest attempt failed', 'warn'],
-    ['Failed attempts', data.failed_assets, Object.entries(data.failures_by_status).map(([status, count]) =>
-      `${formatStatus(status)} ${count}`).join(', ') || 'No recent failures', 'warn'],
+    ['Stale inventory', data.stale_assets, 'Inventory awaiting refresh', 'warn'],
     ['Never Scanned', data.never_scanned, 'Awaiting first scan', 'warn'],
     ['Software', data.total_software, 'Active inventory items', ''],
   ];

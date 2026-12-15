@@ -22,6 +22,15 @@ from app.services.connection_check import check_connection
 router = APIRouter(prefix="/api/v1/scan-tasks")
 
 ACTIVE = ("QUEUED", "RUNNING")
+COLLECTED = ("SUCCESS", "PARTIAL_SUCCESS")
+
+
+def has_collected_targets():
+    return select(ScanTaskTarget.id).where(
+        ScanTaskTarget.run_id == ScanTaskRun.id, ScanTaskTarget.status.in_(COLLECTED)
+    ).exists()
+
+
 effective_status = case(
     (ScanTaskTarget.scan_id.is_(None) & ScanTaskTarget.status.in_(ACTIVE), "FAILED"),
     else_=ScanTaskTarget.status,
@@ -124,13 +133,21 @@ async def list_tasks(db: Annotated[AsyncSession, Depends(get_session)],
                      limit: Annotated[int, Query(ge=1, le=100)] = 25,
                      offset: Annotated[int, Query(ge=0)] = 0):
     tasks = (await db.scalars(select(ScanTask).order_by(ScanTask.id.desc()).offset(offset).limit(limit))).all()
-    latest = select(func.max(ScanTaskRun.id)).where(
-        ScanTaskRun.task_id.in_([task.id for task in tasks])
+    task_ids = [task.id for task in tasks]
+    latest = select(ScanTaskRun.task_id, func.max(ScanTaskRun.id)).where(
+        ScanTaskRun.task_id.in_(task_ids)
     ).group_by(ScanTaskRun.task_id)
-    runs = (await db.scalars(select(ScanTaskRun).where(ScanTaskRun.id.in_(latest)))).all()
-    by_task = {run["task_id"]: run for run in await summarize_runs(db, runs)}
-    return {"items": [{**task_document(task), "latest_run": by_task.get(task.id)} for task in tasks],
-            "total": await db.scalar(select(func.count()).select_from(ScanTask))}
+    latest_ids = dict((await db.execute(latest)).tuples().all())
+    collected_ids = dict((await db.execute(latest.where(has_collected_targets()))).tuples().all())
+    run_ids = set(latest_ids.values()) | set(collected_ids.values())
+    runs = (await db.scalars(select(ScanTaskRun).where(ScanTaskRun.id.in_(run_ids)))).all()
+    by_id = {run["id"]: run for run in await summarize_runs(db, runs)}
+    return {"items": [{
+        **task_document(task),
+        "latest_run": by_id.get(latest_ids.get(task.id)),
+        "latest_collected_run": by_id.get(collected_ids.get(task.id)),
+    } for task in tasks], "total": await db.scalar(select(func.count()).select_from(ScanTask))}
+
 
 
 @router.post("", status_code=201, dependencies=[Depends(require_permission("scans:manage"))])
@@ -233,9 +250,12 @@ async def task_connection_check(task_id: int, data: ConnectionCheckSelection, db
 @router.get("/{task_id}/runs", dependencies=[Depends(require_permission("scans:read"))])
 async def task_runs(task_id: int, db: Annotated[AsyncSession, Depends(get_session)],
                     limit: Annotated[int, Query(ge=1, le=100)] = 25,
-                    offset: Annotated[int, Query(ge=0)] = 0):
+                    offset: Annotated[int, Query(ge=0)] = 0,
+                    status_group: Literal["collected"] | None = None):
     task = await task_or_404(db, task_id)
     query = select(ScanTaskRun).where(ScanTaskRun.task_id == task_id)
+    if status_group == "collected":
+        query = query.where(has_collected_targets())
     runs = (await db.scalars(query.order_by(ScanTaskRun.id.desc()).offset(offset).limit(limit))).all()
     total = await db.scalar(select(func.count()).select_from(query.subquery()))
     return {"task": task_document(task), "items": await summarize_runs(db, runs), "total": total}

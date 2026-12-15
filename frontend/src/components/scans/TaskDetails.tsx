@@ -2,8 +2,8 @@ import { useEffect, useState } from 'react';
 import { useAccess } from '../../auth/access';
 import { api, downloadTaskLog } from '../../api/client';
 import { ConnectionCheck, ScanTargetResult, ScanTask, ScanTaskRun } from '../../types';
-import { collectedScanStatuses, fmt, formatStatus, statusClass } from '../../utils/format';
-import { ConnectionResults } from './ConnectionResults';
+import { collectedScanStatuses, fmt, formatSchedule, formatStatus, isCollectedScan, statusClass } from '../../utils/format';
+import { ConnectionResults, hasSuccessfulConnection } from './ConnectionResults';
 import { Empty } from '../common/Empty';
 import { Pagination } from '../common/Pagination';
 
@@ -34,18 +34,20 @@ export function TaskDetails({ task, onEdit, onRerun }: {
   const [pending, setPending] = useState(false);
   const [checkTargets, setCheckTargets] = useState<string[]>([]);
   const [checkCredential, setCheckCredential] = useState('');
-  const [checks, setChecks] = useState<ConnectionCheck[]>([]);
+  const [checks, setChecks] = useState<ConnectionCheck[]>();
   const [checking, setChecking] = useState(false);
   const latest = task.latest_run;
-  const runId = selected ?? latest?.id;
+  const collected = task.latest_collected_run;
+  const runId = selected ?? collected?.id;
+  const latestCollectedCount = (collected?.counts.SUCCESS ?? 0) + (collected?.counts.PARTIAL_SUCCESS ?? 0);
 
   useEffect(() => {
     let current = true;
-    api<{ items: ScanTaskRun[]; total: number }>(`/scan-tasks/${task.id}/runs?limit=${PAGE_SIZE}&offset=${historyOffset}`)
+    api<{ items: ScanTaskRun[]; total: number }>(`/scan-tasks/${task.id}/runs?status_group=collected&limit=${PAGE_SIZE}&offset=${historyOffset}`)
       .then(({ items, total }) => { if (current) { setHistory(items); setHistoryTotal(total); } })
       .catch((e) => { if (current) setError(e.message); });
     return () => { current = false; };
-  }, [task.id, latest?.id, historyOffset]);
+  }, [task.id, collected?.id, historyOffset]);
 
   useEffect(() => {
     if (!runId) return;
@@ -63,7 +65,7 @@ export function TaskDetails({ task, onEdit, onRerun }: {
     }
     void load();
     return () => { current = false; clearTimeout(timer); };
-  }, [task.id, runId]);
+  }, [task.id, runId, latestCollectedCount]);
 
   async function rerun() {
     setPending(true);
@@ -84,13 +86,13 @@ export function TaskDetails({ task, onEdit, onRerun }: {
 
   async function checkConnections() {
     setChecking(true);
-    setChecks([]);
+    setChecks(undefined);
     setError('');
     try {
       const result = await api<{ items: ConnectionCheck[] }>(`/scan-tasks/${task.id}/connection-check`, {
         method: 'POST', body: JSON.stringify({ addresses: checkTargets, credential_id: Number(checkCredential) || undefined }),
       });
-      setChecks(result.items);
+      setChecks(result.items.filter((item) => hasSuccessfulConnection(item.stages)));
     } catch (error) {
       setError((error as Error).message);
     } finally {
@@ -99,8 +101,9 @@ export function TaskDetails({ task, onEdit, onRerun }: {
   }
 
   const currentRun = run?.id === runId ? run : undefined;
-  const results = currentRun?.targets_results.filter((item) => !filter || item.status === filter) ?? [];
-  const statuses = [...new Set(currentRun?.targets_results.map((item) => item.status) ?? [])].sort();
+  const collectedResults = currentRun?.targets_results.filter((item) => isCollectedScan(item.status)) ?? [];
+  const results = collectedResults.filter((item) => !filter || item.status === filter);
+  const statuses = [...new Set(collectedResults.map((item) => item.status))].sort();
   const pageOffset = Math.min(offset, Math.max(0, Math.floor((results.length - 1) / PAGE_SIZE) * PAGE_SIZE));
   const active = Boolean(latest?.counts.RUNNING || latest?.counts.QUEUED);
   return (
@@ -121,14 +124,16 @@ export function TaskDetails({ task, onEdit, onRerun }: {
         <dt>Platform</dt><dd>{task.platform === 'windows' ? 'Windows / WinRM' : 'Linux / SSH'}</dd>
         <dt>Profile</dt><dd>{formatStatus(task.profile || 'full_inventory')}</dd>
         <dt>Segment</dt><dd>{task.segment || 'default'}</dd>
+        <dt>Weekly schedule</dt><dd>{formatSchedule(task.schedule ?? null)}</dd>
         <dt>Credentials</dt><dd>{task.credential_ids?.length ?? (task.credential_id == null ? 0 : 1)}</dd>
         <dt>Projects</dt><dd>{task.projects.join(', ') || '—'}</dd>
       </dl>
+      {!runId && <Empty text="No collected runs" />}
       {runId && <div className="list-toolbar">
         <div className="actions">
           <select aria-label="Run history" value={history.some((item) => item.id === runId) ? runId : ''} onChange={(e) => {
             if (!e.target.value) return;
-            setSelected(Number(e.target.value)); setFilter(''); setOffset(0);
+            setSelected(Number(e.target.value)); setFilter(''); setOffset(0); setCheckTargets([]); setChecks(undefined);
           }}>
             {!history.some((item) => item.id === runId) && <option value="">Run #{runId}</option>}
             {history.map((item) => <option key={item.id} value={item.id}>Run #{item.id} · {fmt(item.created_at)}</option>)}
@@ -166,41 +171,45 @@ export function TaskDetails({ task, onEdit, onRerun }: {
         {canManage && checkTargets.length === MAX_CHECK_TARGETS && <p className="task-selection-limit muted" role="status">
           Up to {MAX_CHECK_TARGETS} addresses per connection check.
         </p>}
-        {checks.length > 0 && <ConnectionResults items={checks} />}
+        {checks && <ConnectionResults items={checks} />}
         <div className="table-wrap">
           <table className="compact-table">
             <thead><tr><th>IP address</th><th>Status</th><th>Collected</th><th>Finished</th></tr></thead>
             <tbody>
-              {results.slice(pageOffset, pageOffset + PAGE_SIZE).map((item) => (
-                <tr key={item.ip_address}>
-                  <td>
-                    {canManage ? <label className="task-address-select">
-                      <input type="checkbox" aria-label={`Select ${item.ip_address}`}
-                        checked={checkTargets.includes(item.ip_address)}
-                        disabled={checking || (checkTargets.length >= MAX_CHECK_TARGETS && !checkTargets.includes(item.ip_address))}
-                        onChange={(event) => {
-                          const checked = event.currentTarget.checked;
-                          setCheckTargets((previous) => checked
-                            ? [...previous, item.ip_address] : previous.filter((address) => address !== item.ip_address));
-                        }} />
-                      <code>{item.ip_address}</code>
-                    </label> : <code>{item.ip_address}</code>}
-                    {item.result.hostname && item.result.hostname !== item.ip_address && <small className="cell-meta">{item.result.hostname}</small>}
-                  </td>
-                  <td><span className={statusClass(item.status)}>{formatStatus(item.status)}</span></td>
-                  <td>{item.error || (item.result.software_count == null ? '—' : `${item.result.software_count} software items`)}</td>
-                  <td>{fmt(item.result.finished_at)}
-                    {item.result.worker_id && <small className="cell-meta">{item.result.worker_id}</small>}
-                    {item.result.credential_attempts?.length ? <details>
-                      <summary>Diagnostics</summary>
-                      {item.result.credential_attempts.map((attempt, index) => attempt.stages ? <ConnectionResults key={index}
-                        items={[{ ...attempt, ip_address: attempt.ip_address || item.ip_address } as ConnectionCheck]} /> : <small key={index} className="cell-meta">
-                          {attempt.stage || attempt.status} {attempt.duration_ms == null ? '' : ' · ' + attempt.duration_ms + ' ms'}
-                        </small>)}
-                    </details> : null}
-                  </td>
-                </tr>
-              ))}
+              {results.slice(pageOffset, pageOffset + PAGE_SIZE).map((item) => {
+                const attempts = item.result.credential_attempts?.filter((attempt) =>
+                  attempt.stages ? hasSuccessfulConnection(attempt.stages) : isCollectedScan(attempt.status)) ?? [];
+                return (
+                  <tr key={item.ip_address}>
+                    <td>
+                      {canManage ? <label className="task-address-select">
+                        <input type="checkbox" aria-label={`Select ${item.ip_address}`}
+                          checked={checkTargets.includes(item.ip_address)}
+                          disabled={checking || (checkTargets.length >= MAX_CHECK_TARGETS && !checkTargets.includes(item.ip_address))}
+                          onChange={(event) => {
+                            const checked = event.currentTarget.checked;
+                            setCheckTargets((previous) => checked
+                              ? [...previous, item.ip_address] : previous.filter((address) => address !== item.ip_address));
+                          }} />
+                        <code>{item.ip_address}</code>
+                      </label> : <code>{item.ip_address}</code>}
+                      {item.result.hostname && item.result.hostname !== item.ip_address && <small className="cell-meta">{item.result.hostname}</small>}
+                    </td>
+                    <td><span className={statusClass(item.status)}>{formatStatus(item.status)}</span></td>
+                    <td>{item.result.software_count == null ? '—' : `${item.result.software_count} software items`}</td>
+                    <td>{fmt(item.result.finished_at)}
+                      {item.result.worker_id && <small className="cell-meta">{item.result.worker_id}</small>}
+                      {attempts.length > 0 && <details>
+                        <summary>Diagnostics</summary>
+                        {attempts.map((attempt, index) => attempt.stages ? <ConnectionResults key={index}
+                          items={[{ ...attempt, ip_address: attempt.ip_address || item.ip_address } as ConnectionCheck]} /> : <small key={index} className="cell-meta">
+                            {formatStatus(attempt.status)} {attempt.duration_ms == null ? '' : ' · ' + attempt.duration_ms + ' ms'}
+                          </small>)}
+                      </details>}
+                    </td>
+                  </tr>
+                );
+              })}
               {!results.length && <tr><td colSpan={4}><Empty text="No collected results for this selection" /></td></tr>}
             </tbody>
           </table>

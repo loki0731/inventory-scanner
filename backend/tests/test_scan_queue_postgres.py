@@ -476,6 +476,7 @@ async def test_named_scan_task_edit_rerun_and_report(postgres, monkeypatch, all_
     config = {
         "name": "Office inventory", "targets": "192.0.2.0/29 192.0.2.2",
         "platform": "windows", "credential_id": credential_id, "projects": ["Office"],
+        "schedule": {"weekday": 2, "time": "03:30", "timezone": "Europe/Moscow"},
     }
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test",
                            headers={"Authorization": f"Bearer {settings.api_token.get_secret_value()}"}) as client:
@@ -483,6 +484,7 @@ async def test_named_scan_task_edit_rerun_and_report(postgres, monkeypatch, all_
         created = await client.post(base, json=config)
         assert created.status_code == 201, created.text
         task = created.json()
+        assert task["schedule"] == config["schedule"]
         first = task["latest_run"]
         task_path = f"{base}/{task['id']}"
         assert first["counts"] == {"QUEUED": 5, "SKIPPED": 1}
@@ -524,6 +526,11 @@ async def test_named_scan_task_edit_rerun_and_report(postgres, monkeypatch, all_
 
         listing = (await client.get(base)).json()
         assert listing["items"][0]["latest_run"]["id"] == second.json()["id"]
+        assert listing["items"][0]["latest_collected_run"]["id"] == first["id"]
+        filtered_runs = (await client.get(task_path + "/runs", params={"status_group": "collected"})).json()
+        assert filtered_runs["total"] == 1
+        assert [run["id"] for run in filtered_runs["items"]] == [first["id"]]
+        assert filtered_runs["task"]["schedule"] == config["schedule"]
 
 
 async def test_project_survives_member_move(postgres):

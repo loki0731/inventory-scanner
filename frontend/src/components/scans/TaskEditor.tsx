@@ -1,7 +1,7 @@
 import { FormEvent, useState } from 'react';
 import { api } from '../../api/client';
 import { CollectionProfile, ScanTask } from '../../types';
-import { parseLabels } from '../../utils/format';
+import { parseLabels, weekdays } from '../../utils/format';
 import { Field } from '../common/Field';
 import { Modal } from '../common/Modal';
 import { CredentialPicker } from './CredentialPicker';
@@ -26,7 +26,10 @@ export function TaskEditor({ task, onClose, onSaved }: {
   const [segment, setSegment] = useState(task?.segment || 'default');
   const [paths, setPaths] = useState(task?.portable_paths?.join('\n') || '');
   const [maxConcurrent, setMaxConcurrent] = useState(task?.max_concurrent || 5);
-  const [schedule, setSchedule] = useState(task?.schedule ?? null);
+  const [scheduleEnabled, setScheduleEnabled] = useState(Boolean(task?.schedule));
+  const [schedule, setSchedule] = useState(task?.schedule ?? {
+    weekday: 0, time: '02:00', timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+  });
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
 
@@ -39,7 +42,7 @@ export function TaskEditor({ task, onClose, onSaved }: {
         method: task ? 'PUT' : 'POST',
         body: JSON.stringify({
           name, targets, platform, credential_ids: credentialIds,
-          profile, segment, schedule, max_concurrent: maxConcurrent,
+          profile, segment, schedule: scheduleEnabled ? schedule : null, max_concurrent: maxConcurrent,
           portable_paths: paths.split('\n').map((path) => path.trim()).filter(Boolean),
           projects: project ? [project] : [], tags: parseLabels(tags),
         }),
@@ -84,14 +87,14 @@ export function TaskEditor({ task, onClose, onSaved }: {
         {platform === 'windows' && <Field label="Portable software paths (one per line)" full>
           <textarea rows={2} value={paths} onChange={(e) => setPaths(e.target.value)} />
         </Field>}
-        <Field label="Weekly schedule" full>
-          <label><input type="checkbox" checked={Boolean(schedule)}
-            onChange={(e) => setSchedule(e.target.checked ? { weekday: 0, time: '02:00', timezone: 'UTC' } : null)} /> Enable</label>
-        </Field>
-        {schedule && <>
+        <label className="check full">
+          <input type="checkbox" checked={scheduleEnabled} onChange={(e) => setScheduleEnabled(e.currentTarget.checked)} />
+          Weekly schedule
+        </label>
+        {scheduleEnabled && <>
           <Field label="Day">
             <select value={schedule.weekday} onChange={(e) => setSchedule({ ...schedule, weekday: Number(e.target.value) })}>
-              {['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'].map((day, index) =>
+              {weekdays.map((day, index) =>
                 <option key={day} value={index}>{day}</option>)}
             </select>
           </Field>
