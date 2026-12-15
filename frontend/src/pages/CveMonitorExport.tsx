@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { api, downloadInventory, ExportSelection } from '../api/client';
 import { Asset } from '../types';
+import { useAccess } from '../auth/access';
 import { fmt } from '../utils/format';
 
 type Snapshot = { snapshot_id: number; collected_at: string; status: string };
@@ -9,7 +10,9 @@ type SnapshotPage = { items: Snapshot[]; next_before_id: number | null };
 type Summary = { assets: number; software: number; incomplete_assets: number };
 type Platform = '' | 'linux' | 'windows';
 
-export function ExportInventory() {
+export function CveMonitorExport() {
+  const canReadAssets = useAccess('assets:read');
+  const canReadInventory = useAccess('inventory:read');
   const [params] = useSearchParams();
   const initialAsset = Number(params.get('asset')) || 0;
   const [mode, setMode] = useState<'current' | 'snapshot'>('current');
@@ -22,7 +25,7 @@ export function ExportInventory() {
   const [snapshot, setSnapshot] = useState(0);
   const [nextSnapshot, setNextSnapshot] = useState<number | null>(null);
   const [search, setSearch] = useState('');
-  const [loadingAssets, setLoadingAssets] = useState(true);
+  const [loadingAssets, setLoadingAssets] = useState(canReadAssets);
   const [loadingSnapshots, setLoadingSnapshots] = useState(false);
   const [preview, setPreview] = useState<Summary>();
   const [previewError, setPreviewError] = useState('');
@@ -30,6 +33,7 @@ export function ExportInventory() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
+    if (!canReadAssets) return;
     const controller = new AbortController();
     async function loadAssets() {
       try {
@@ -51,7 +55,7 @@ export function ExportInventory() {
     }
     void loadAssets();
     return () => controller.abort();
-  }, []);
+  }, [canReadAssets]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -131,11 +135,12 @@ export function ExportInventory() {
   }
 
   return (
-    <>
+    <section className="cve-export">
       <header className="page-head">
         <div>
-          <h2>Inventory Export</h2>
-          <p>Download the JSON file and import it into CVE-Monitor.</p>
+          {canReadInventory && <Link className="back-link" to="/software">‹ Software Inventory</Link>}
+          <h2>CVE Monitor JSON</h2>
+          <p>Download inventory to import into CVE Monitor.</p>
         </div>
       </header>
       {(error || previewError) && <div className="alert error" role="alert">{error || previewError}</div>}
@@ -145,13 +150,13 @@ export function ExportInventory() {
             <label className="field"><span>Inventory source</span>
               <select aria-label="Inventory source" value={mode} disabled={busy || loadingSnapshots} onChange={(event) => { setSnapshot(0); setMode(event.target.value as typeof mode); }}>
                 <option value="current">Current inventory</option>
-                <option value="snapshot">Scan snapshot</option>
+                <option value="snapshot" disabled={!canReadAssets && !initialAsset}>Scan snapshot</option>
               </select>
             </label>
             <label className="field"><span>Operating system</span>
               <select aria-label="Operating system" value={platform} disabled={busy || loadingSnapshots} onChange={(event) => {
                 setPlatform(event.target.value as Platform);
-                if (mode === 'snapshot') { setSnapshot(0); setSnapshotAsset(0); }
+                if (mode === 'snapshot') { setSnapshot(0); setSnapshotAsset(canReadAssets ? 0 : initialAsset); }
               }}>
                 <option value="">All operating systems</option><option value="windows">Windows</option><option value="linux">Linux</option>
               </select>
@@ -163,13 +168,13 @@ export function ExportInventory() {
               <label className="field"><span>Assets</span>
                 <select aria-label="Assets" value={scope} disabled={busy} onChange={(event) => setScope(event.target.value as typeof scope)}>
                   <option value="all">All assets matching the OS filter</option>
-                  <option value="selected">Selected assets</option>
+                  <option value="selected" disabled={!canReadAssets && !initialAsset}>Selected assets</option>
                 </select>
               </label>
             </div>
           )}
 
-          {(mode === 'snapshot' || scope === 'selected') && (
+          {canReadAssets && (mode === 'snapshot' || scope === 'selected') && (
             <>
               <div className="toolbar">
                 <input aria-label="Search assets" placeholder="Hostname or IP address" value={search} onChange={(event) => setSearch(event.target.value)} />
@@ -230,6 +235,6 @@ export function ExportInventory() {
           </button>
         </section>
       </div>
-    </>
+    </section>
   );
 }

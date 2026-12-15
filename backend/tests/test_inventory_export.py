@@ -234,3 +234,163 @@ async def test_old_snapshot_warns_current_export_but_remains_historically_comple
     assert current["software"][0]["observation_status"] == "STALE"
     assert archived["completeness"] == "COMPLETE"
     assert archived["software"][0]["observation_status"] == "PRESENT"
+
+
+@requires_postgres
+async def test_selected_software_report_formats(client, postgres, monkeypatch):
+    from io import BytesIO
+
+    from docx import Document
+    from openpyxl import load_workbook
+
+    sessions, _, _ = postgres
+    asset_id = await add_asset(sessions)
+    await save_scan(monkeypatch, asset_id)
+    route = f"/api/v1/exports/assets/{asset_id}/software"
+    columns = ["version", "name"]
+    settings = {"format": "xlsx", "columns": columns, "group": "applications"}
+    preview = await client.post(route + "/preview", json=settings)
+    assert preview.status_code == 200
+    expected = preview.json()
+    assert expected["columns"] == ["Installed version", "Software"]
+    assert expected["rows"] == [["1:3.1-2+deb12u1", "Криптография 🛡"]]
+
+    excel = await client.post(route, json=settings)
+    assert excel.status_code == 200, excel.text
+    assert excel.headers["content-disposition"].endswith('-software.xlsx"')
+    sheet = load_workbook(BytesIO(excel.content)).active
+    assert list(sheet.values) == [tuple(expected["columns"]), tuple(expected["rows"][0])]
+
+    word = await client.post(route, json={**settings, "format": "docx"})
+    assert word.status_code == 200
+    table = Document(BytesIO(word.content)).tables[0]
+    assert [[cell.text for cell in row.cells] for row in table.rows] == [expected["columns"], expected["rows"][0]]
+
+    pdf = await client.post(route, json={**settings, "format": "pdf"})
+    assert pdf.status_code == 200
+    assert pdf.headers["content-type"] == "application/pdf"
+    assert pdf.content.startswith(b"%PDF-")
+    assert b"DejaVuSans" in pdf.content
+
+    invalid = await client.post(route, json={**settings, "columns": ["name", "name"]})
+    assert invalid.status_code == 422
+    missing = await client.post("/api/v1/exports/assets/99999/software/preview", json=settings)
+    assert missing.status_code == 404
+    assert (await client.get("/api/v1/inventory/software")).status_code == 404
+    assert (await client.get(f"/api/v1/assets/{asset_id}/inventory/compare")).status_code == 404
+    assert (await client.get(f"/api/v1/assets/{asset_id}/identity-review")).status_code == 404
+    assert (await client.post(f"/api/v1/assets/{asset_id}/connection-check")).status_code == 404
+    assert (await client.get("/api/v1/integrations")).status_code == 404
+
+
+@requires_postgres
+async def test_current_inventory_export_with_browser_session(client, postgres, monkeypatch):
+    from datetime import timedelta
+    from secrets import token_urlsafe
+
+    from app.core.auth import SESSION_COOKIE, token_digest
+    from app.db.models import AccessRole, AccountSession, UserAccount, utcnow
+
+    sessions, _, _ = postgres
+    asset_id = await add_asset(sessions)
+    await save_scan(monkeypatch, asset_id)
+    token = token_urlsafe(32)
+    async with sessions.begin() as db:
+        role = AccessRole(name="Browser exporter", permissions=["exports:read"])
+        db.add(role)
+        await db.flush()
+        user = UserAccount(username="browser-exporter", password_hash="fixture", role_id=role.id,
+                           enabled=True, approved_at=utcnow())
+        db.add(user)
+        await db.flush()
+        db.add(AccountSession(user_id=user.id, token_hash=token_digest(token),
+                              expires_at=utcnow() + timedelta(minutes=5)))
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test",
+        headers={"X-Inventory-Request": "1"}, cookies={SESSION_COOKIE: token},
+    ) as browser:
+        preview = await browser.post(BASE + "/preview", json={"asset_ids": [asset_id]})
+        assert preview.status_code == 200, preview.text
+        assert preview.json()["assets"] == 1
+        assert preview.json()["software"] == 1
+        download = await file_response(browser, {"asset_ids": [asset_id]})
+        assert download.json()["assets"][0]["software"][0]["name"] == "Криптография 🛡"
+
+
+@requires_postgres
+async def test_fleet_software_export_uses_latest_snapshots_and_vendor_search(client, postgres, monkeypatch):
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    sessions, _, _ = postgres
+    async with sessions.begin() as db:
+        hosts = [
+            Asset(hostname="alpha", ip_address="192.0.2.1", platform="windows", segment="office"),
+            Asset(hostname="beta", ip_address="192.0.2.2", platform="windows", segment="plant"),
+            Asset(hostname="gamma", ip_address="192.0.2.3", platform="windows"),
+        ]
+        db.add_all(hosts)
+        await db.flush()
+        alpha, beta, gamma = (host.id for host in hosts)
+
+    async def collect(scan_id, asset_id, started):
+        names = {alpha: "alpha", beta: "beta", gamma: "gamma"}
+        raw = RawInventory()
+        raw.system.hostname = names[asset_id]
+        raw.system.platform = "windows"
+        raw.coverage["registry"] = {"status": "SUCCESS"}
+        raw.software.append(SoftwareItem(
+            name="Chromium" if asset_id == beta else "Google Chrome" if asset_id == alpha else "Firefox",
+            version="13.0", vendor="Google LLC" if asset_id != gamma else "Mozilla",
+            source="registry", ecosystem="windows", architecture="x64",
+        ))
+        if asset_id == alpha:
+            raw.software.extend([
+                SoftwareItem(name="Google Chrome 13.0", version="13.0", vendor="Google LLC",
+                             source="msi", ecosystem="windows", architecture="x64"),
+                SoftwareItem(name="Google Updater", version="15.0", vendor="Google LLC",
+                             source="registry", ecosystem="windows", architecture="x64"),
+            ])
+        return queue.ScanResult("SUCCESS", payload=normalize(
+            raw, scan_id=scan_id, started_at=started, finished_at=started, status="SUCCESS",
+        ))
+
+    monkeypatch.setattr(queue, "collect_scan", collect)
+    for asset_id in (alpha, beta, gamma, alpha):
+        await queue.create_scan(asset_id)
+        assert await queue.process_next_scan(asyncio.Event())
+
+    route = BASE + "/software"
+    request = {
+        "query": "  gOoGle  ", "format": "xlsx", "group": "applications",
+        "columns": ["asset_hostname", "name", "asset_ip", "asset_segment", "version"],
+    }
+    preview = await client.post(route + "/preview", json=request)
+    assert preview.status_code == 200, preview.text
+    data = preview.json()
+    assert data == {
+        "columns": ["Asset", "Software", "IP address", "Network segment", "Installed version"],
+        "rows": [
+            ["alpha", "Google Chrome", "192.0.2.1", "office", "13.0"],
+            ["beta", "Chromium", "192.0.2.2", "plant", "13.0"],
+        ],
+        "total": 2, "assets": 2,
+    }
+    result = await client.post(route, json=request)
+    assert result.status_code == 200
+    assert list(load_workbook(BytesIO(result.content)).active.values) == [
+        tuple(data["columns"]), *(tuple(row) for row in data["rows"]),
+    ]
+    all_rows = (await client.post(route + "/preview", json={**request, "group": "all"})).json()
+    assert all_rows["total"] == 3 and all_rows["assets"] == 2
+
+    async with sessions.begin() as db:
+        host = await db.get(Asset, beta)
+        host.last_scan_status = "TIMEOUT"
+    fresh = (await client.post(route + "/preview", json={**request, "include_stale": False})).json()
+    assert fresh["total"] == fresh["assets"] == 1
+    assert fresh["rows"][0][0] == "alpha"
+    invalid = await client.post(route + "/preview", json={**request, "query": "  "})
+    assert invalid.status_code == 422

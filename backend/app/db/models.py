@@ -37,6 +37,10 @@ class Asset(Base):
     hostname: Mapped[str] = mapped_column(String(255), index=True)
     fqdn: Mapped[str | None] = mapped_column(String(255), index=True)
     ip_address: Mapped[str] = mapped_column(String(64), index=True)
+    segment: Mapped[str] = mapped_column(String(100), default="default", server_default="default")
+    address_history: Mapped[list[dict]] = mapped_column(JSON, default=list, server_default=text("'[]'"))
+    portable_paths: Mapped[list[str]] = mapped_column(JSON, default=list, server_default=text("'[]'"))
+    __table_args__ = (Index("ix_assets_segment_address", "segment", "ip_address"),)
     platform: Mapped[str] = mapped_column(String(32), index=True)
     credential_id: Mapped[int | None] = mapped_column(ForeignKey("credentials.id", ondelete="SET NULL"), index=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
@@ -69,6 +73,11 @@ class Scan(Base):
     software_count: Mapped[int] = mapped_column(Integer, default=0)
     collectors_ok: Mapped[int] = mapped_column(Integer, default=0)
     collectors_failed: Mapped[int] = mapped_column(Integer, default=0)
+    worker_id: Mapped[str | None] = mapped_column(String(100))
+    worker_claim: Mapped[str | None] = mapped_column(String(36))
+    worker_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    profile: Mapped[str] = mapped_column(String(32), default="full_inventory", server_default="full_inventory")
+    diagnostics: Mapped[list[dict]] = mapped_column(JSON, default=list, server_default=text("'[]'"))
     cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     __table_args__ = (
         Index("ix_scans_asset_started", "asset_id", "started_at"),
@@ -84,6 +93,7 @@ class ScanTask(Base):
     name: Mapped[str] = mapped_column(String(160))
     configuration: Mapped[dict] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ScanTaskRun(Base):
@@ -146,6 +156,15 @@ class InventorySnapshot(Base):
     collected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     fingerprint: Mapped[str] = mapped_column(String(64), index=True)
     payload: Mapped[dict] = mapped_column(JSON)
+
+class SnapshotDelivery(Base):
+    __tablename__ = "snapshot_deliveries"
+    snapshot_id: Mapped[int] = mapped_column(ForeignKey("inventory_snapshots.id", ondelete="CASCADE"), primary_key=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(String(160))
+
 
 class InventoryEvent(Base):
     __tablename__ = "inventory_events"

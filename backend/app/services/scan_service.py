@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextvars import ContextVar
+from time import monotonic
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -56,6 +58,15 @@ from app.services.errors import classify_error
 from app.services.inventory_merge import merge_raw_inventory
 
 logger = logging.getLogger(__name__)
+scan_trace: ContextVar[dict | None] = ContextVar("scan_trace", default=None)
+
+
+def record_stage(stage: str) -> None:
+    trace = scan_trace.get()
+    if trace is not None:
+        trace["stage"] = stage
+        trace["started"] = monotonic()
+
 
 _DPKG_IDS = {"debian", "ubuntu", "linuxmint", "pop", "kali", "mx", "raspbian", "elementary"}
 _APK_IDS = {"alpine"}
@@ -109,6 +120,7 @@ class CredentialInventory:
     error: str | None = None
     collectors_ok: int = 0
     collectors_failed: int = 0
+    stage: str | None = None
 
 
 async def collect_scan(scan_id: int, asset_id: int, started: datetime) -> ScanResult:
@@ -127,16 +139,52 @@ async def collect_scan(scan_id: int, asset_id: int, started: datetime) -> ScanRe
             if address != asset.ip_address or configuration["platform"] != asset.platform:
                 return ScanResult("FAILED", "Asset address or platform changed after the task was queued")
             ids = task_credential_ids(configuration)
+    profile = (configuration if task is not None else {}).get("profile", "full_inventory")
+    portable_paths = (configuration if task is not None else {}).get("portable_paths") or asset.portable_paths or []
     if not ids:
         return ScanResult("AUTH_FAILED", "No credential assigned")
+
+    return await collect_for_target(asset, scan_id, started, profile, portable_paths, ids)
+
+
+async def collect_for_target(
+    asset: Asset, scan_id: int, started: datetime, profile: str, portable_paths: list[str], ids: list[int],
+    credentials: dict[int, tuple[Credential, str]] | None = None,
+) -> ScanResult:
+    if profile in {"connection_check", "discovery"}:
+        from app.services.connection_check import check_connection
+        if credentials is None:
+            async with SessionLocal() as db:
+                selected = [(await db.get(Credential, credential_id), None) for credential_id in ids]
+        else:
+            selected = [credentials[credential_id] for credential_id in ids if credential_id in credentials]
+        attempts = []
+        for credential, secret in selected:
+            if credential is None:
+                continue
+            attempt = await check_connection(asset, credential, secret=secret)
+            attempts.append(attempt)
+            if attempt["hostname"]:
+                return ScanResult("SUCCESS", credential_attempts=attempts)
+        errors = [step for attempt in attempts for step in attempt["stages"] if step["status"] not in {"SUCCESS", "SKIPPED"}]
+        error = errors[0] if errors else {"status": "AUTH_FAILED", "stage": "credential"}
+        return ScanResult(error["status"], f'{error["stage"]}: {error["status"]}', credential_attempts=attempts)
 
     aggregate = None
     attempts = []
     ok = failed = 0
     for credential_id in ids:
+        attempt_started = monotonic()
         try:
             async with asyncio.timeout(settings.scan_timeout if len(ids) > 1 else None):
-                result = await collect_with_credential(asset, credential_id, scan_id)
+                asset.portable_paths = portable_paths
+                asset.inventory_profile = profile
+                if credentials is None:
+                    result = await collect_with_credential(asset, credential_id, scan_id)
+                elif credential_id in credentials:
+                    result = await collect_with_credential(asset, credential_id, scan_id, credentials[credential_id])
+                else:
+                    result = CredentialInventory("AUTH_FAILED", error="Credential unavailable")
         except TimeoutError:
             result = CredentialInventory("TIMEOUT", error=f"Exceeded per-credential timeout ({settings.scan_timeout}s)")
         raw = result.inventory
@@ -147,7 +195,11 @@ async def collect_scan(scan_id: int, asset_id: int, started: datetime) -> ScanRe
         ):
             result = CredentialInventory("FAILED", error="Reported host identity differs from other observations for this IP")
             raw = None
-        attempts.append({"credential_id": credential_id, "status": result.status, "error": result.error})
+        attempts.append({
+            "credential_id": credential_id, "status": result.status, "error": result.error,
+            "duration_ms": round((monotonic() - attempt_started) * 1000),
+            "stage": result.stage, "coverage": raw.coverage if raw else {},
+        })
         ok += result.collectors_ok
         failed += result.collectors_failed
         if raw is None:
@@ -182,40 +234,57 @@ async def collect_scan(scan_id: int, asset_id: int, started: datetime) -> ScanRe
         aggregate, scan_id=scan_id, started_at=started,
         finished_at=datetime.now(timezone.utc), status=status,
     )
+    if profile == "software_inventory":
+        payload["profile"] = profile
+        payload["complete"] = False
+        if status == "SUCCESS":
+            status = "PARTIAL_SUCCESS"
+            payload["scan"]["status"] = status
     return ScanResult(status, error, ok, failed, payload, attempts)
 
 
-async def collect_with_credential(asset: Asset, credential_id: int, scan_id: int) -> CredentialInventory:
+async def collect_with_credential(
+    asset: Asset, credential_id: int, scan_id: int, resolved: tuple[Credential, str] | None = None,
+) -> CredentialInventory:
     connection: Connection | None = None
-    raw_inventory = RawInventory()
+    raw_inventory = RawInventory(portable_paths=asset.portable_paths or [])
     ok = failed = 0
     stage = "Load scan configuration"
+    record_stage(stage)
 
     try:
-        async with SessionLocal() as db:
-            credential = await db.get(Credential, credential_id, with_for_update={"key_share": True, "read": True})
-            if credential is None:
-                raise ScanFailure("AUTH_FAILED", "Credential not found")
-            try:
-                secret = decrypt_secret(credential.encrypted_secret)
-            except InvalidTag as exc:
-                raise ScanFailure(
-                    "FAILED", "Saved credential could not be decrypted. Check the scanner encryption key or re-enter the credential."
-                ) from exc
-            credential.last_used_at = datetime.now(timezone.utc)
-            await db.commit()
+        if resolved is not None:
+            credential, secret = resolved
+        else:
+            async with SessionLocal() as db:
+                credential = await db.get(Credential, credential_id, with_for_update={"key_share": True, "read": True})
+                if credential is None:
+                    raise ScanFailure("AUTH_FAILED", "Credential not found")
+                try:
+                    secret = decrypt_secret(credential.encrypted_secret)
+                except InvalidTag as exc:
+                    raise ScanFailure(
+                        "FAILED", "Saved credential could not be decrypted. Check the scanner encryption key or re-enter the credential."
+                    ) from exc
+                credential.last_used_at = datetime.now(timezone.utc)
+                await db.commit()
 
         if asset.platform == "linux":
             stage = f"SSH connection to {asset.ip_address}:{credential.port or 22}"
+            record_stage(stage)
             connection = await _connect_ssh(asset, credential, secret)
             stage = "Linux inventory collection"
             ok, failed = await _collect_linux(connection, raw_inventory)
         elif asset.platform == "windows":
             connection = _create_winrm(asset, credential, secret)
             stage = f"WinRM connection to {asset.ip_address}:{connection.port} ({'HTTPS' if connection.https else 'HTTP'})"
+            record_stage(stage)
             await connection.connect()
             stage = "Windows inventory collection"
-            ok, failed = await _collect_windows(connection, raw_inventory)
+            if getattr(asset, "inventory_profile", "full_inventory") == "software_inventory":
+                ok, failed = await _collect_windows(connection, raw_inventory, software_only=True)
+            else:
+                ok, failed = await _collect_windows(connection, raw_inventory)
         else:
             raise ScanFailure("FAILED", f"Unsupported platform: {asset.platform}")
 
@@ -231,12 +300,12 @@ async def collect_with_credential(asset: Asset, credential_id: int, scan_id: int
             error = f"{failed} collector(s) failed: {collectors}"
         return CredentialInventory("PARTIAL_SUCCESS" if failed else "SUCCESS", raw_inventory, error, ok, failed)
     except ScanFailure as exc:
-        return CredentialInventory(exc.status, error=exc.message[:4000], collectors_ok=ok, collectors_failed=failed)
+        return CredentialInventory(exc.status, error=exc.message[:4000], collectors_ok=ok, collectors_failed=failed, stage=stage)
     except Exception as exc:
         logger.error("Scan %s error: %s", scan_id, exc, exc_info=True)
         message = str(exc).strip() or type(exc).__name__
         return CredentialInventory(classify_error(exc), error=f"{stage}: {message}"[:4000],
-                                   collectors_ok=ok, collectors_failed=failed)
+                                   collectors_ok=ok, collectors_failed=failed, stage=stage)
     finally:
         if connection:
             try:
@@ -246,12 +315,31 @@ async def collect_with_credential(asset: Asset, credential_id: int, scan_id: int
 
 
 async def save_inventory(db: AsyncSession, scan: Scan, asset: Asset, payload: dict) -> None:
+    from app.services.software_registry_projection import update_registry
+
+    await db.execute(select(Asset.id).where(Asset.id == asset.id).with_for_update())
     previous = await db.scalar(
         select(InventorySnapshot)
         .where(InventorySnapshot.asset_id == asset.id)
         .order_by(InventorySnapshot.id.desc())
         .limit(1)
     )
+    if previous and previous.scan_id == scan.id:
+        return
+    if previous and scan.started_at:
+        previous_scan = await db.get(Scan, previous.scan_id)
+        if previous_scan and previous_scan.started_at and previous_scan.started_at > scan.started_at:
+            return
+    if previous and payload.get("profile") == "software_inventory":
+        for section in ("updates", "features", "capabilities", "drivers"):
+            if section in previous.payload:
+                payload[section] = previous.payload[section]
+        for source in ("updates", "windows_feature", "windows_capability", "driver"):
+            if source in previous.payload.get("coverage", {}):
+                payload["coverage"][source] = {
+                    **previous.payload["coverage"][source],
+                    "status": CollectionStatus.UNAVAILABLE, "reason": "Not collected by the software inventory profile",
+                }
     asset.pending_discovery = False
     identity = payload.setdefault("asset", {})
     identity["asset_id"] = asset.id
@@ -290,6 +378,10 @@ async def save_inventory(db: AsyncSession, scan: Scan, asset: Asset, payload: di
     asset.last_scan_at = scan.finished_at
     asset.inventory_fingerprint = fp
     await db.flush()
+    await update_registry(db, snapshot, scan.finished_at or snapshot.collected_at, consolidated)
+    if settings.cve_monitor_import_url:
+        from app.db.models import SnapshotDelivery
+        db.add(SnapshotDelivery(snapshot_id=snapshot.id))
 
 
 async def save_unavailable_inventory(db, scan: Scan, asset: Asset) -> None:
@@ -357,10 +449,12 @@ async def _collect_linux(connection: SSHConnection, raw: RawInventory) -> tuple[
 # Windows — этапы 1–7
 # ---------------------------------------------------------------------------
 
-async def _collect_windows(connection: WinRMConnection, raw: RawInventory) -> tuple[int, int]:
+async def _collect_windows(connection: WinRMConnection, raw: RawInventory, *, software_only: bool = False) -> tuple[int, int]:
     ok = failed = 0
 
     for cls, critical, description in _WINDOWS_COLLECTORS:
+        if software_only and cls in {WindowsFeaturesCollector, WindowsUpdateCollector}:
+            continue
         collector = cls()
         try:
             status = await _run_collector(collector, connection, raw)
@@ -389,11 +483,11 @@ async def _collect_windows(connection: WinRMConnection, raw: RawInventory) -> tu
 # Connection helpers
 # ---------------------------------------------------------------------------
 
-async def _connect_ssh(asset: Asset, credential: Credential, secret: str) -> SSHConnection:
+def _create_ssh(asset: Asset, credential: Credential, secret: str) -> SSHConnection:
     if credential.type not in {"ssh_password", "ssh_private_key"}:
         raise ScanFailure("AUTH_FAILED", "Invalid credential type for SSH")
 
-    conn = SSHConnection(
+    return SSHConnection(
         asset.ip_address,
         credential.port or 22,
         credential.username,
@@ -402,6 +496,10 @@ async def _connect_ssh(asset: Asset, credential: Credential, secret: str) -> SSH
         timeout=settings.ssh_connect_timeout,
         command_timeout=settings.command_timeout,
     )
+
+
+async def _connect_ssh(asset: Asset, credential: Credential, secret: str) -> SSHConnection:
+    conn = _create_ssh(asset, credential, secret)
     try:
         await asyncio.wait_for(conn.connect(), settings.ssh_connect_timeout)
         return conn
@@ -447,6 +545,16 @@ def _create_winrm(asset: Asset, credential: Credential, secret: str) -> WinRMCon
 # Collector runner
 # ---------------------------------------------------------------------------
 
+_COLLECTOR_SCOPES = {
+    "registry": "Accessible machine and user uninstall hives",
+    "msi": "Products visible to Windows Installer under this account",
+    "appx": "AppX packages visible under the reported user scope",
+    "service": "Windows services visible to this account",
+    "dpkg": "Installed dpkg package database",
+    "rpm": "Installed RPM package database",
+    "apk": "Installed APK package database",
+}
+
 _WINDOWS_SOURCES = {
     "windows.services": ("service",),
     "windows.features": ("windows_feature", "windows_capability", "driver"),
@@ -459,6 +567,8 @@ async def _run_collector(collector, connection, raw: RawInventory) -> Collection
         len(raw.software), len(raw.updates), len(raw.services),
         len(raw.features), len(raw.capabilities), len(raw.drivers),
     )
+    started = monotonic()
+    record_stage(collector.name)
     try:
         reported = await asyncio.wait_for(collector.collect(connection, raw), settings.command_timeout)
     except Exception as exc:
@@ -466,7 +576,11 @@ async def _run_collector(collector, connection, raw: RawInventory) -> Collection
             "AUTH_FAILED", "UNREACHABLE", "TIMEOUT",
         } else CollectionStatus.FAILED
         for source in sources:
-            raw.coverage[source] = {"collector": collector.name, "status": status}
+            raw.coverage[source] = {
+                **raw.coverage.get(source, {}), "collector": collector.name, "status": status,
+                "duration_ms": round((monotonic() - started) * 1000), "reason": classify_error(exc),
+                "scope": _COLLECTOR_SCOPES.get(source, collector.name),
+            }
         raise
 
     after = (
@@ -488,6 +602,12 @@ async def _run_collector(collector, connection, raw: RawInventory) -> Collection
         status = CollectionStatus.SUCCESS if after != before else CollectionStatus.EMPTY
     for source in sources:
         entry = raw.coverage.setdefault(source, {"collector": collector.name, "status": status})
+        entry["duration_ms"] = round((monotonic() - started) * 1000)
+        entry.setdefault("scope", _COLLECTOR_SCOPES.get(source, collector.name))
+        entry["observations"] = sum(item.source == source for item in raw.software)
+        if entry["status"] not in {CollectionStatus.SUCCESS, CollectionStatus.EMPTY}:
+            entry.setdefault("reason", "Scope verification incomplete" if entry["status"] == CollectionStatus.PARTIAL
+                             else "Collector reported no verified coverage")
         if source == "updates":
             entry["scope"] = "Win32_QuickFixEngineering"
     return status

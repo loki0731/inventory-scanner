@@ -2,7 +2,7 @@ import { NavLink } from 'react-router-dom';
 
 import { useContext, useState } from 'react';
 import { ChangePassword } from '../credentials/ChangePassword';
-import { AccessContext, allows, sections } from '../../auth/access';
+import { AccessContext, sectionDestination, sections } from '../../auth/access';
 
 export function Sidebar({ onLogout }: { onLogout: () => void }) {
   const identity = useContext(AccessContext);
@@ -19,12 +19,17 @@ export function Sidebar({ onLogout }: { onLogout: () => void }) {
         </div>
       </div>
       <nav aria-label="Main navigation">
-        {sections.filter((item) => allows(identity, item.permission)).map(({ path: to, title: label, icon }) => (
-          <NavLink key={to} to={to} title={label} aria-label={label} className={({ isActive }) => (isActive ? 'nav-active' : '')}>
-            <span className="nav-icon" aria-hidden="true">{icon}</span>
-            <span className="nav-label">{label}</span>
-          </NavLink>
-        ))}
+        {sections.flatMap((section) => {
+          const to = sectionDestination(identity, section);
+          if (!to) return [];
+          const { title: label, icon } = section;
+          return [
+            <NavLink key={to} to={to} title={label} aria-label={label} className={({ isActive }) => (isActive ? 'nav-active' : '')}>
+              <span className="nav-icon" aria-hidden="true">{icon}</span>
+              <span className="nav-label">{label}</span>
+            </NavLink>,
+          ];
+        })}
       </nav>
       <div className="sidebar-bottom">
         <div className="secure">

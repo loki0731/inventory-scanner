@@ -284,7 +284,7 @@ def export_os(raw: dict) -> OS | None:
 
 async def project_asset(db, asset, namespace, snapshot, reference_time) -> AssetExport:
     historical = snapshot is not None
-    history = select(Scan).where(Scan.asset_id == asset.id)
+    history = select(Scan).where(Scan.asset_id == asset.id, Scan.profile.in_(("full_inventory", "software_inventory")))
     if historical:
         last = await db.get(Scan, snapshot.scan_id)
         previous = history.where(Scan.id <= snapshot.scan_id)
@@ -425,6 +425,9 @@ async def generate_export(db, selection: ExportSelection, *, preview: bool = Fal
     try:
         if file is not None:
             write(header.model_dump_json().encode("utf-8")[:-1] + b',"assets":[')
+        # Cookie authentication reads the account in this request session.
+        # Release that read transaction before opening the export snapshot.
+        await db.rollback()
         async with db.begin():
             await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
             namespace = UUID((await db.get(InventoryFeedState, 1)).scanner_instance_id)

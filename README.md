@@ -1,57 +1,74 @@
 # Kage Inventory
 
-![Inventory Scanner — Asset & Software Inventory](frontend/src/assets/backstage.png)
+**Agentless, credentialed inventory for Windows and Linux.**
 
-Kage Inventory collects hardware and software inventory from Linux hosts over SSH and Windows hosts over WinRM. Use the web interface to register hosts, run scans on demand or on a schedule, review changes, and export inventory for manual import into CVE-Monitor.
+Kage Inventory collects software, operating system, and hardware data over SSH and WinRM. Schedule scans, verify collection coverage, track software changes, and export the inventory for reporting or import into CVE Monitor.
 
-| Platform | Connection | Examples of collected data |
-| --- | --- | --- |
-| Linux | SSH with a password or private key | System information and packages from dpkg, RPM, or APK |
-| Windows | WinRM with a password | System information, installed applications, Windows features, services, and updates |
+[Quick start](#quick-start) · [Software inventory](#software-inventory) · [CVE Monitor](#cve-monitor) · [Development](#development) · [Documentation](#documentation)
 
-The scanner uses read-only collection commands. When a host is unreachable or authentication fails, its last successful inventory is preserved.
+![Kage Inventory dashboard showing coverage, recent scans, and registered assets](docs/screenshots/dashboard.webp)
+
+*The screenshots use demonstration data from an isolated Kage Inventory instance.*
+
+## What you can do
+
+| Workflow | Capabilities |
+| --- | --- |
+| Collect inventory | Scan Linux over SSH and Windows over WinRM. Use on-demand and scheduled tasks, credentialed discovery, and connection checks. |
+| Verify coverage | Inspect collector and connection results. Keep the last known inventory when a host or source becomes unavailable. |
+| Find software | Search installations across projects. Browse by product, vendor, version, or asset. Create static and rule-based software groups. |
+| Track changes | Review new, removed, reappeared, and updated installations with their discovery time and source. |
+| Export | Build XLSX, DOCX, and PDF reports from the complete filtered result. Download versioned JSON for CVE Monitor. |
 
 ## Quick start
 
-You need Docker with the Compose plugin, Python 3 to generate local secrets, and network access from the scanner to the SSH or WinRM endpoints of the hosts you want to inventory.
+**Prerequisites** Docker with Compose, Python 3 for generating an encryption key, and connectivity from the scanner to the SSH or WinRM services you intend to inventory.
 
-Copy the environment template if you are setting up the project for the first time.
+1. Copy the environment template and generate an encryption key.
 
-```sh
-cp .env.example .env
-python3 -c 'import base64, secrets; print("CREDENTIAL_ENCRYPTION_KEY=" + base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())'
-```
+   ```sh
+   cp .env.example .env
+   python3 -c 'import base64, secrets; print("CREDENTIAL_ENCRYPTION_KEY=" + base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())'
+   ```
 
-Set the generated encryption key in `.env`. If an integration requires bearer authentication, set a separate random `API_TOKEN` and use `Authorization: Bearer <API_TOKEN>`. The backend uses `CREDENTIAL_ENCRYPTION_KEY` to encrypt stored SSH and WinRM credentials. Keep the key available when restarting the scanner or restoring its database. [Security details](docs/security.md)
+2. Set the generated `CREDENTIAL_ENCRYPTION_KEY` in `.env`. Keep the key available for restarts and database restores. [Security and access](docs/security.md)
+3. Start the stack.
 
-```sh
-docker compose up --build -d
-docker compose ps
-```
+   ```sh
+   docker compose up -d --build
+   docker compose ps
+   ```
 
-Compose starts PostgreSQL, the FastAPI backend, and the React interface served by Nginx. The backend applies database migrations at startup, and PostgreSQL stores data in a named volume. [Architecture and scan queue](docs/architecture.md)
+4. Open [Kage Inventory](http://localhost:3000) and complete the one-time administrator setup. In **Credentials**, add an SSH password, SSH private key, or WinRM password as appropriate. Register a host in **Assets** and run a scan. Follow its progress in **Scan Tasks** and review the result in **Inventory**.
 
-| Service | Local address |
+Compose starts PostgreSQL, the FastAPI backend, and the React frontend served by Nginx. The backend applies Alembic migrations during startup. PostgreSQL uses a named data volume.
+
+| Endpoint | Local URL |
 | --- | --- |
-| Web interface | <http://localhost:3000> |
-| API documentation | <http://localhost:8000/docs> |
+| Web application | <http://localhost:3000> |
+| OpenAPI UI | <http://localhost:8000/docs> |
 | API health | <http://localhost:8000/health> |
 | Database readiness | <http://localhost:8000/ready> |
 
-## Run your first scan
+## Software inventory
 
-1. Set up the first administrator on the first visit, then sign in with that account.
-2. In **Credentials**, create an entry for your host. Use `ssh_password` or `ssh_private_key` for Linux, or `winrm_password` for Windows. For `ssh_private_key`, provide the contents of the private key.
-3. In **Assets**, add the host and select its credential. Start a scan from the asset list.
-4. In **Scans**, check the job status and collector results. Open **Inventory** to review the collected software and changes.
+Open **Software Inventory → Vendors** and choose a publisher to see its installations across all accessible projects. Narrow the results with filters or switch to assets, products, or versions. Use **Software Groups** to save manual selections or rules. **Export** downloads filtered or selected rows with the columns and report sections you choose.
 
-## Export inventory
+![Software Inventory showing installed software, vendor, version, source, and asset](docs/screenshots/software-inventory.webp)
 
-Open **Inventory Export** to download a schema-validated JSON file for manual import into CVE-Monitor. The file uses inventory schema version `1.0`. [Export contract](docs/cve-monitor-integration.md) · [JSON Schema](docs/schemas/inventory-export-1.0.json) · [Example export](docs/examples/inventory-export-1.0.json)
+From an asset's software table, **Find on all assets** opens the same product in the global registry. [Software Inventory guide](docs/software-inventory.md)
 
-## Development and tests
+## CVE Monitor
 
-Run the backend suite with Python 3.12.
+Open **Software Inventory → CVE Monitor JSON**, choose current inventory or a saved scan snapshot, then select **Download JSON**. Import the file into CVE Monitor. The download includes versioned software observations, operating system details, coverage, and scan metadata.
+
+![CVE Monitor JSON export showing selected assets and a file preview](docs/screenshots/cve-monitor-export.webp)
+
+The [export contract](docs/cve-monitor-integration.md) covers the API, coverage semantics, and supported scopes. See the [JSON Schema](docs/schemas/inventory-export-1.0.json) and [example export](docs/examples/inventory-export-1.0.json). For automatic snapshot delivery, see [segment workers and data exchange](docs/architecture.md#segment-workers-and-data-exchange).
+
+## Development
+
+The backend uses Python 3.12, FastAPI, SQLAlchemy, and PostgreSQL. The frontend uses Node.js 22, React, TypeScript, and Vite.
 
 ```sh
 cd backend
@@ -61,9 +78,7 @@ python -m pip install -r requirements.txt
 python -m pytest -q
 ```
 
-To include the PostgreSQL integration tests, set `TEST_DATABASE_URL` to a test database whose user can create schemas. [Integration test setup](docs/architecture.md#scan-jobs)
-
-Build the frontend with Node.js 22.
+Set `TEST_DATABASE_URL` to a PostgreSQL test database whose user can create schemas to include the integration tests. See [scan jobs and test setup](docs/architecture.md#scan-jobs).
 
 ```sh
 cd frontend
@@ -71,20 +86,22 @@ npm install
 npm run build
 ```
 
-With the Compose stack running, verify the export download through Nginx from the repository root.
+To smoke-test the JSON attachment through Nginx, configure a test `API_TOKEN`, run the Compose stack and invoke the test from the repository root.
 
 ```sh
 node --env-file=.env --test frontend/tests/export-nginx.test.mjs
 ```
 
-Set `INVENTORY_TEST_URL` if the web interface is available at an address other than `http://127.0.0.1:3000`.
+Set `INVENTORY_TEST_URL` to test an instance at an address other than `http://127.0.0.1:3000`.
 
-## Local accounts and roles
+## Documentation
 
-On the first visit, **Set up administrator** asks for a password and its confirmation for the fixed `administrator` username. Complete setup before exposing the application to other users. Anyone who can reach an uninitialized instance can complete this one-time step. Setup signs you in and closes permanently after success. An upgraded installation with an active access administrator goes straight to the normal sign-in screen.
-
-Users can register from the sign-in screen, or an administrator can create their accounts under **Access management → Users → New user**. All new user accounts require approval. Under **Access management → Users → Review access**, assign a role and select **Approve sign-in**. Signed-in users can change their password from the sidebar. Integrations can authenticate directly against the API with a configured token.
-
-The migration creates Administrator, Operator and Viewer roles. Use **Roles** to add or edit permissions by resource. A manage permission includes read access for that resource. Roles apply across the workspace, including all projects. The API token retains administrative access for integrations and recovery.
-
-Browser sign-ins use an HTTP-only session cookie and expire after eight hours. For HTTPS deployments, set `SESSION_COOKIE_SECURE=true` before starting Docker Compose so browsers send the session cookie only over HTTPS.
+| Guide | Contents |
+| --- | --- |
+| [Architecture](docs/architecture.md) | Scan jobs, collection profiles, segments, workers, and delivery |
+| [Software Inventory](docs/software-inventory.md) | Catalog, groups, normalization, change history, and reports |
+| [CVE Monitor export contract](docs/cve-monitor-integration.md) | Download scopes, endpoints, JSON fields, and coverage |
+| [Importer requirements](docs/cve-monitor-tz.md) | Validation, idempotency, and historical snapshots |
+| [Inventory data formats](docs/inventory-schema.md) | Scan snapshots and the versioned export schema |
+| [Security and access](docs/security.md) | Credential handling, accounts, roles, and secure deployment |
+| [Frontend](frontend/README.md) | Local development, production serving, and routes |

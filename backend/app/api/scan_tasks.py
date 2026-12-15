@@ -1,20 +1,23 @@
-from typing import Annotated
+import asyncio
+from ipaddress import ip_address
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import PlainTextResponse, StreamingResponse
-from pydantic import Field, StringConstraints
+from pydantic import BaseModel, Field, IPvAnyAddress, StringConstraints
 from sqlalchemy import case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.assets import queue_bulk_targets, validate_credentials
-from app.services.target_discovery import TargetDiscoveryError, TargetSelection, discover_targets, parse_targets
+from app.services.target_discovery import TargetSelection, parse_targets
 from app.core.auth import require_permission
 from app.db.database import get_session
-from app.db.models import Scan, ScanTask, ScanTaskRun, ScanTaskTarget, utcnow
-from app.schemas import BulkScanCreate, Label
+from app.db.models import Asset, Credential, Scan, ScanTask, ScanTaskRun, ScanTaskTarget, utcnow
+from app.schemas import BulkScanCreate, Label, WeeklySchedule
 from app.domain.task_credentials import task_credential_ids
 from app.services.audit import audit
 from app.services.catalogue_lock import lock_catalogue
+from app.services.connection_check import check_connection
 
 router = APIRouter(prefix="/api/v1/scan-tasks")
 
@@ -29,6 +32,9 @@ class TaskConfiguration(BulkScanCreate):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
     credential_id: int | None = Field(default=None, gt=0)
     credential_ids: list[Annotated[int, Field(gt=0)]] | None = None
+    profile: Literal["full_inventory", "software_inventory", "connection_check", "discovery"] = "full_inventory"
+    schedule: WeeklySchedule | None = None
+    max_concurrent: int = Field(default=5, ge=1, le=50)
     projects: list[Label] = Field(default_factory=list, max_length=1)
 
     def settings(self) -> dict:
@@ -54,13 +60,9 @@ def validated_targets(text: str) -> list[str]:
         raise HTTPException(422, str(exc)) from exc
 
 
-async def discover_task_targets(text: str) -> TargetSelection:
-    try:
-        return await discover_targets(text)
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
-    except TargetDiscoveryError as exc:
-        raise HTTPException(503, str(exc)) from exc
+def select_task_targets(text: str) -> TargetSelection:
+    targets = validated_targets(text)
+    return TargetSelection(targets, targets, [])
 
 
 async def task_or_404(db: AsyncSession, task_id: int, *, lock: bool = False) -> ScanTask:
@@ -101,7 +103,8 @@ async def start_run(db: AsyncSession, task: ScanTask, selection: TargetSelection
 
     await validate_credentials(db, ids, task.configuration["platform"])
     config = BulkScanCreate.model_validate({**task.configuration, "credential_id": ids[0]})
-    result = await queue_bulk_targets(db, config, selection.reachable, task_credential=True)
+    result = await queue_bulk_targets(db, config, selection.reachable, task_credential=True,
+                                      profile=task.configuration.get("profile", "full_inventory"))
     run = ScanTaskRun(task_id=task.id, name=task.name, configuration=task.configuration)
     db.add(run)
     await db.flush()
@@ -138,7 +141,7 @@ async def create_task(data: TaskConfiguration, db: Annotated[AsyncSession, Depen
         raise HTTPException(400, "Choose a credential before running the task")
     await validate_credentials(db, ids, data.platform)
     await db.rollback()
-    selection = await discover_task_targets(data.targets)
+    selection = select_task_targets(data.targets)
     await lock_catalogue(db)
     task = ScanTask(name=data.name, configuration=configuration)
     db.add(task)
@@ -188,7 +191,7 @@ async def rerun_task(task_id: int, db: Annotated[AsyncSession, Depends(get_sessi
     if await task_has_active_run(db, task.id):
         raise HTTPException(409, "This task already has an active run")
     await db.rollback()
-    selection = await discover_task_targets(configuration["targets"])
+    selection = select_task_targets(configuration["targets"])
 
     await lock_catalogue(db)
     task = await task_or_404(db, task_id, lock=True)
@@ -197,6 +200,34 @@ async def rerun_task(task_id: int, db: Annotated[AsyncSession, Depends(get_sessi
     run = await start_run(db, task, selection)
     await db.commit()
     return run
+
+
+class ConnectionCheckSelection(BaseModel):
+    addresses: list[IPvAnyAddress] = Field(min_length=1, max_length=10)
+    credential_id: int | None = Field(default=None, gt=0)
+
+
+@router.post("/{task_id}/connection-check", dependencies=[Depends(require_permission("scans:manage"))])
+async def task_connection_check(task_id: int, data: ConnectionCheckSelection, db: AsyncSession = Depends(get_session)):
+    task = await task_or_404(db, task_id)
+    addresses = set(data.addresses)
+    targets = {ip_address(address) for address in validated_targets(task.configuration["targets"])}
+    if not addresses <= targets:
+        raise HTTPException(422, "Select addresses configured in this task")
+    ids = task_credential_ids(task.configuration)
+    credential_id = data.credential_id or (ids[0] if ids else None)
+    if credential_id not in ids:
+        raise HTTPException(422, "Choose one of the task credentials")
+    platform = task.configuration["platform"]
+    await validate_credentials(db, [credential_id], platform)
+    credential = await db.get(Credential, credential_id)
+    db.expunge(credential)
+    await db.rollback()
+    results = await asyncio.gather(*(
+        check_connection(Asset(ip_address=str(address), platform=platform), credential)
+        for address in dict.fromkeys(data.addresses)
+    ))
+    return {"items": results}
 
 
 @router.get("/{task_id}/runs", dependencies=[Depends(require_permission("scans:read"))])

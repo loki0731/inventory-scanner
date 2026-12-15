@@ -4,7 +4,7 @@ import { test } from 'node:test';
 test('Nginx serves the export page and forwards the JSON attachment', async () => {
   const base = process.env.INVENTORY_TEST_URL ?? 'http://127.0.0.1:3000';
   assert.ok(process.env.API_TOKEN, 'Set API_TOKEN for the running Inventory Scanner');
-  const page = await fetch(new URL('/export', base));
+  const page = await fetch(new URL('/software/export', base));
   assert.equal(page.status, 200);
   assert.match(page.headers.get('server') ?? '', /nginx/i);
   assert.match(await page.text(), /<div id="root">/);

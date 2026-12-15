@@ -16,7 +16,10 @@ async def save_task_target(
     target.result = {
         "started_at": scan.started_at.isoformat() if scan.started_at else None,
         "finished_at": scan.finished_at.isoformat() if scan.finished_at else None,
-        "hostname": identity.get("hostname"),
+        "hostname": identity.get("hostname") or next((
+            attempt.get("hostname") for attempt in credential_attempts or [] if attempt.get("hostname")
+        ), None),
+        "worker_id": scan.worker_id,
         "fqdn": identity.get("fqdn"),
         "os": identity.get("os", {}).get("name"),
         "software_count": scan.software_count,
@@ -24,7 +27,7 @@ async def save_task_target(
         "collectors_failed": scan.collectors_failed,
         "credential_attempts": credential_attempts or [],
         "coverage": [
-            {"source": source, "collector": detail.get("collector"), "status": detail.get("status")}
+            {"source": source, **detail}
             for source, detail in sorted(coverage.items())
         ],
         "collector_errors": [

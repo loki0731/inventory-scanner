@@ -116,7 +116,7 @@ $pkgs = try {
     Get-AppxPackage -ErrorAction Stop
 }
 $packages = @($pkgs | Select-Object Name,@{n="Version";e={[string]$_.Version}},Publisher,PublisherId,Architecture,
-    PackageFullName,PackageFamilyName,IsFramework,InstallLocation)
+    PackageFullName,PackageFamilyName,IsFramework,IsResourcePackage,InstallLocation)
 [pscustomobject]@{scope=$scope;packages=$packages} | ConvertTo-Json -Compress -Depth 3
 """
 

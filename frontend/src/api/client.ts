@@ -58,6 +58,28 @@ export async function downloadExport(assetId: number, ext: 'json' | 'csv') {
   await saveDownload(await request(`/exports/assets/${assetId}.${ext}`), `asset-${assetId}-inventory.${ext}`);
 }
 
+export type SoftwareReportFormat = 'xlsx' | 'docx' | 'pdf';
+export type SoftwareReportGroup = 'applications' | 'other' | 'all';
+export type SoftwareReportSelection = {
+  format: SoftwareReportFormat;
+  group: SoftwareReportGroup;
+  columns: string[];
+  include_stale: boolean;
+  query?: string;
+};
+
+export function softwareReportPath(assetId?: number) {
+  return assetId === undefined ? '/exports/inventory/software' : '/exports/assets/' + assetId + '/software';
+}
+
+export async function downloadSoftwareReport(assetId: number | undefined, selection: SoftwareReportSelection) {
+  const response = await request(softwareReportPath(assetId), {
+    method: 'POST', body: JSON.stringify(selection),
+  });
+  const prefix = assetId === undefined ? 'all-assets' : 'asset-' + assetId;
+  await saveDownload(response, prefix + '-software.' + selection.format);
+}
+
 export type ExportSelection = { asset_ids?: number[]; platform?: 'linux' | 'windows'; snapshot_id?: number };
 
 export async function downloadInventory(selection: ExportSelection) {
@@ -75,4 +97,11 @@ export async function downloadTaskLog(taskId: number, runId?: number) {
 
 export async function downloadScanLog() {
   await saveDownload(await request('/scans/log.txt'), 'individual-scans.txt');
+}
+
+export async function downloadRegistryReport(selection: { format: SoftwareReportFormat; [key: string]: unknown }) {
+  const response = await request('/exports/inventory/software/registry', {
+    method: 'POST', body: JSON.stringify(selection),
+  });
+  await saveDownload(response, 'software_inventory.' + selection.format);
 }

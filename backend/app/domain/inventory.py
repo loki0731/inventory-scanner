@@ -52,6 +52,7 @@ class SoftwareItem:
 
 @dataclass
 class RawInventory:
+    portable_paths: list[str] = field(default_factory=list)
     system: SystemInfo = field(default_factory=SystemInfo)
     software: list[SoftwareItem] = field(default_factory=list)
     updates: list[dict] = field(default_factory=list)

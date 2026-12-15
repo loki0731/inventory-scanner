@@ -19,7 +19,7 @@ from app.schemas import (
 )
 from app.services.audit import audit
 from app.services.catalogue_lock import lock_catalogue
-from app.services.target_discovery import TargetDiscoveryError, discover_targets, parse_targets
+from app.services.target_discovery import parse_targets
 from app.services.scan_queue import ActiveScanError, AssetNotFoundError, create_scan, enqueue_scan
 
 
@@ -207,14 +207,11 @@ async def create_asset(
 @router.post("/bulk-scan", status_code=202, dependencies=[Depends(require_permission("scans:manage"))])
 async def bulk_scan(data: BulkScanCreate, db: AsyncSession = Depends(get_session)):
     try:
-        selection = await discover_targets(data.targets)
+        targets = parse_targets(data.targets)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    except TargetDiscoveryError as exc:
-        raise HTTPException(503, str(exc)) from exc
 
-    result = await queue_bulk_targets(db, data, selection.reachable)
-    result["skipped"].extend(selection.skipped)
+    result = await queue_bulk_targets(db, data, targets)
     await db.commit()
     return result
 
@@ -227,17 +224,18 @@ async def validate_credentials(db: AsyncSession, ids: list[int], platform: str) 
     ).order_by(Credential.id).with_for_update(read=True))).all()
     if len(credentials) != len(ids):
         raise HTTPException(400, "A selected credential no longer exists. Choose a replacement.")
-    if any((item.type == "winrm_password") != (platform == "windows") for item in credentials):
+    allowed = {"winrm_password"} if platform == "windows" else {"ssh_password", "ssh_private_key"}
+    if any(item.type not in allowed for item in credentials):
         raise HTTPException(400, "Credentials must match the selected platform")
 
 
 async def queue_bulk_targets(
-    db: AsyncSession, data: BulkScanCreate, targets: list[str], *, task_credential: bool = False,
+    db: AsyncSession, data: BulkScanCreate, targets: list[str], *, task_credential: bool = False, profile: str = 'full_inventory',
 ) -> dict:
     await lock_catalogue(db)
     await validate_credentials(db, [data.credential_id], data.platform)
     existing = (await db.scalars(
-        select(Asset).where(Asset.ip_address.in_(targets)).order_by(Asset.id).with_for_update()
+        select(Asset).where(Asset.segment == data.segment, Asset.ip_address.in_(targets)).order_by(Asset.id).with_for_update()
     )).all()
     by_address = {asset.ip_address: asset for asset in existing}
     if len(existing) != len(by_address):
@@ -251,6 +249,7 @@ async def queue_bulk_targets(
         if asset is None:
             asset = Asset(hostname=address, ip_address=address, platform=data.platform,
                           credential_id=data.credential_id, pending_discovery=True,
+                          segment=data.segment, portable_paths=data.portable_paths,
                           projects=list(dict.fromkeys(data.projects)), tags=list(dict.fromkeys(data.tags)))
             db.add(asset)
             await db.flush()
@@ -283,7 +282,7 @@ async def queue_bulk_targets(
                 asset.tags = tags
                 asset.inventory_updated_at = utcnow()
         try:
-            scan_id = await enqueue_scan(db, asset.id)
+            scan_id = await enqueue_scan(db, asset.id, profile=profile)
         except ActiveScanError:
             skipped.append({"ip_address": address, "reason": "Asset already has an active scan"})
         else:
@@ -316,7 +315,7 @@ async def update_asset(
 ):
     if {"schedule", "enabled"} & data.model_fields_set:
         require_schedule_access(db)
-    if {"ip_address", "projects", "credential_id"} & data.model_fields_set:
+    if {"ip_address", "segment", "projects", "credential_id"} & data.model_fields_set:
         await lock_catalogue(db)
     obj = await db.get(Asset, asset_id, with_for_update=True)
 
@@ -327,6 +326,17 @@ async def update_asset(
         )
 
     values = data.model_dump(exclude_unset=True)
+    new_address = str(values.get("ip_address") or obj.ip_address)
+    new_segment = values.get("segment", obj.segment)
+    if (new_address, new_segment) != (obj.ip_address, obj.segment):
+        conflicting = await db.scalar(select(Asset.id).where(
+            Asset.id != obj.id, Asset.ip_address == new_address, Asset.segment == new_segment,
+        ).limit(1))
+        if conflicting:
+            raise HTTPException(409, f"Address already belongs to asset #{conflicting} in this segment")
+        obj.address_history = [*obj.address_history, {
+            "ip_address": obj.ip_address, "segment": obj.segment, "changed_at": utcnow().isoformat(),
+        }]
 
     if (
         "credential_id" in values

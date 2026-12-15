@@ -1,3 +1,4 @@
+import { BulkDelete, ItemSelection, PageSelection, useRowSelection } from '../common/BulkDelete';
 import { useEffect, useState } from 'react';
 import { useAccess } from '../../auth/access';
 import { api } from '../../api/client';
@@ -24,6 +25,7 @@ export function TaskList({ refresh, selectedId, onSelect, onChange }: {
   const [deleteError, setDeleteError] = useState('');
   const [deleting, setDeleting] = useState<number>();
   const [edit, setEdit] = useState<ScanTask>();
+  const selection = useRowSelection();
 
   useEffect(() => {
     let current = true;
@@ -53,6 +55,7 @@ export function TaskList({ refresh, selectedId, onSelect, onChange }: {
     setDeleting(task.id);
     try {
       await api(`/scan-tasks/${task.id}`, { method: 'DELETE' });
+      selection.toggle([{ id: task.id, label: task.name }], false);
       if (selectedId === task.id) onSelect(undefined);
       onChange();
     } catch (e) {
@@ -66,12 +69,23 @@ export function TaskList({ refresh, selectedId, onSelect, onChange }: {
   return <>
     {deleteError && <div className="alert error" role="alert">{deleteError} <button onClick={() => setDeleteError('')}>Dismiss</button></div>}
     {error && <div className="alert error" role="alert">{error}</div>}
+    {canManage && <BulkDelete selection={selection} resource="scan tasks" path={(id) => `/scan-tasks/${id}`}
+      consequence="Deleting tasks removes their reports and requests cancellation of their active scans. Assets and credentials are kept."
+      onDeleted={(items) => {
+        if (items.some(({ id }) => id === selectedId)) onSelect(undefined);
+        onChange();
+      }} />}
     <div className="table-wrap workspace-table">
       <table className="compact-table">
-        <thead><tr><th>Task</th><th>Latest run</th><th>Results</th><th aria-label="Actions" /></tr></thead>
+        <thead><tr>
+          {canManage && <PageSelection items={tasks.map((task) => ({ id: task.id, label: task.name }))} selection={selection} />}
+          <th>Task</th><th>Latest run</th><th>Results</th><th aria-label="Actions" /></tr></thead>
         <tbody>
           {tasks.map((task) => (
             <tr key={task.id} className={task.id === selectedId ? 'recent-run' : undefined}>
+              {canManage && <td className="bulk-select-cell">
+                <ItemSelection item={{ id: task.id, label: task.name }} selection={selection} />
+              </td>}
               <td><button className="table-link" aria-expanded={task.id === selectedId}
                 onClick={() => onSelect(task.id === selectedId ? undefined : task.id)}>{task.name}</button></td>
               <td>{fmt(task.latest_run?.created_at)}</td>
@@ -82,7 +96,7 @@ export function TaskList({ refresh, selectedId, onSelect, onChange }: {
               </div>}</td>
             </tr>
           ))}
-          {!tasks.length && <tr><td colSpan={4}><Empty text="No scan tasks" /></td></tr>}
+          {!tasks.length && <tr><td colSpan={canManage ? 5 : 4}><Empty text="No scan tasks" /></td></tr>}
         </tbody>
       </table>
     </div>

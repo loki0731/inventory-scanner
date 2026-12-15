@@ -334,7 +334,7 @@ def all_discovery_targets_up(monkeypatch):
     from app.services import target_discovery
 
     async def nmap_fixture(addresses, ipv6):
-        return set(addresses)
+        raise AssertionError("an unauthenticated discovery process must not run")
 
     monkeypatch.setattr(target_discovery, "nmap_live_addresses", nmap_fixture)
 
@@ -716,12 +716,6 @@ async def test_subnet_discovery_queues_only_live_and_explicit_targets(postgres, 
         async with sessions() as db:
             yield db
 
-    async def nmap_fixture(addresses, ipv6):
-        assert not ipv6
-        assert addresses == ["192.0.2.1", "192.0.2.2"]
-        return {"192.0.2.1"}
-
-    monkeypatch.setattr(target_discovery, "nmap_live_addresses", nmap_fixture)
     monkeypatch.setitem(app.dependency_overrides, get_session, override_session)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test",
                            headers={"Authorization": f"Bearer {settings.api_token.get_secret_value()}"}) as client:
@@ -732,14 +726,13 @@ async def test_subnet_discovery_queues_only_live_and_explicit_targets(postgres, 
         assert created.status_code == 201, created.text
         task = created.json()
         run = task["latest_run"]
-        assert run["counts"] == {"QUEUED": 2, "SKIPPED": 1}
+        assert run["counts"] == {"QUEUED": 3}
         report = await client.get(f"/api/v1/scan-tasks/{task['id']}/runs/{run['id']}/log.txt")
-        assert "192.0.2.2  |  skipped" in report.text
-        assert "No response during nmap host discovery" in report.text
+        assert "192.0.2.2" in report.text
         async with sessions() as db:
             rows = (await db.scalars(select(Asset).order_by(Asset.ip_address))).all()
             assert [(row.ip_address, row.platform) for row in rows] == [
-                ("192.0.2.1", "linux"), ("192.0.2.9", "linux"),
+                ("192.0.2.1", "linux"), ("192.0.2.2", "linux"), ("192.0.2.9", "linux"),
             ]
             assert all(row.pending_discovery for row in rows)
 
@@ -944,3 +937,117 @@ async def test_administrator_setup_needs_no_token_and_is_atomic(postgres, monkey
         assert (await reader.post("/api/v1/auth/login", json=credentials)).status_code == 204
         assert (await reader.get("/api/v1/assets")).status_code == 200
         assert (await reader.get(create)).status_code == 403
+
+
+async def test_segments_and_address_history_preserve_asset_identity(postgres, monkeypatch):
+    from app.db.database import get_session
+    from app.db.models import Credential
+
+    sessions, _, _ = postgres
+    async def session():
+        async with sessions() as db:
+            yield db
+
+    monkeypatch.setitem(app.dependency_overrides, get_session, session)
+    async with sessions.begin() as db:
+        credential = Credential(name="segments-test", type="winrm_password", username="test", encrypted_secret="unused")
+        db.add(credential)
+        await db.flush()
+        credential_id = credential.id
+    auth = {"Authorization": f"Bearer {settings.api_token.get_secret_value()}"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers=auth) as client:
+        for segment in ("office", "plant"):
+            response = await client.post("/api/v1/assets/bulk-scan", json={
+                "credential_id": credential_id, "segment": segment, "targets": "192.0.2.13", "platform": "windows",
+            })
+            assert response.status_code == 202, response.text
+        async with sessions() as db:
+            candidates = (await db.scalars(select(Asset).order_by(Asset.segment))).all()
+            assert [(row.segment, row.ip_address) for row in candidates] == [
+                ("office", "192.0.2.13"), ("plant", "192.0.2.13"),
+            ]
+            office = candidates[0]
+        async with sessions.begin() as db:
+            queued = await db.scalar(select(Scan).where(Scan.asset_id == office.id))
+            queued.status = "CANCELLED"
+        updated = await client.put(f"/api/v1/assets/{office.id}", json={"ip_address": "192.0.2.14"})
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["id"] == office.id
+        assert updated.json()["address_history"][0]["ip_address"] == "192.0.2.13"
+
+
+async def test_remote_worker_claim_and_repeat_result(postgres, monkeypatch):
+    from pydantic import SecretStr
+    from app.api import workers
+
+    sessions, locks, _ = postgres
+    monkeypatch.setattr(workers, "SessionLocal", sessions)
+    monkeypatch.setattr(workers, "scan_lock_engine", locks)
+    monkeypatch.setattr(settings, "remote_worker_tokens", {"plant": SecretStr("worker-credential")})
+    asset_id = await add_asset(sessions)
+    async with sessions.begin() as db:
+        asset = await db.get(Asset, asset_id)
+        asset.segment = "plant"
+        scan_id = await queue.enqueue_scan(db, asset_id)
+    async with locks.begin() as connection:
+        assert await queue.claim_scan(connection) is None
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="https://test",
+                           headers={"Authorization": "Bearer worker-credential"}) as client:
+        assert (await client.post("/api/v1/workers/office/claim", json={"worker_id": "collector-1"})).status_code == 401
+        base = "/api/v1/workers/plant"
+        claimed = await client.post(base + "/claim", json={"worker_id": "collector-1"})
+        assert claimed.status_code == 200, claimed.text
+        job = claimed.json()
+        assert job["scan_id"] == scan_id
+        body = {"status": "PARTIAL_SUCCESS", "payload": {"asset": {"hostname": "WIN01"}, "software": [], "coverage": {}}}
+        for _ in range(2):
+            completed = await client.post(base + f"/{scan_id}/result", headers={"Worker-Claim": job["claim"]}, json=body)
+            assert completed.status_code == 200, completed.text
+            assert completed.json()["status"] == "PARTIAL_SUCCESS"
+    async with sessions() as db:
+        assert await db.scalar(select(func.count()).select_from(InventorySnapshot).where(InventorySnapshot.scan_id == scan_id)) == 1
+    from datetime import timedelta
+    from app.db.models import utcnow
+    async with sessions.begin() as db:
+        next_id = await queue.enqueue_scan(db, asset_id)
+    async with locks.begin() as connection:
+        next_job = await queue.claim_scan(connection, segment="plant", worker_id="collector-1")
+        assert next_job.id == next_id
+    async with sessions.begin() as db:
+        stale_job = await db.get(Scan, next_id)
+        stale_job.worker_expires_at = utcnow() - timedelta(seconds=1)
+    await queue.recover_scans()
+    failed = await read_scan(sessions, next_id)
+    assert (failed.status, failed.error) == ("FAILED", "Segment worker lease expired")
+
+
+async def test_cve_delivery_retry_keeps_identifier_and_body(postgres, monkeypatch):
+    import httpx
+    from app.db.models import SnapshotDelivery, utcnow
+    from app.services import cve_delivery
+
+    sessions, _, _ = postgres
+    monkeypatch.setattr(cve_delivery, "SessionLocal", sessions)
+    monkeypatch.setattr(settings, "cve_monitor_import_url", "https://monitor.test/api/v1/inventory/imports")
+    asset_id = await add_asset(sessions)
+
+    async def collect(*_):
+        return queue.ScanResult("SUCCESS", payload={"asset": {"hostname": "WIN01"}, "software": [], "coverage": {}})
+
+    monkeypatch.setattr(queue, "collect_scan", collect)
+    await queue.create_scan(asset_id)
+    assert await queue.process_next_scan(asyncio.Event())
+    requests = []
+    def monitor(request):
+        requests.append(request.content)
+        return httpx.Response(503) if len(requests) == 1 else httpx.Response(200, json={"new_snapshots": 1})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(monitor)) as client:
+        assert await cve_delivery.deliver_snapshot(client)
+        async with sessions.begin() as db:
+            item = await db.scalar(select(SnapshotDelivery))
+            assert item.last_error == "HTTP 503"
+            item.next_attempt_at = utcnow()
+        assert await cve_delivery.deliver_snapshot(client)
+        assert not await cve_delivery.deliver_snapshot(client)
+    assert requests[0] == requests[1]

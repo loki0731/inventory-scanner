@@ -1,6 +1,10 @@
 """Shared projection for inventory observations."""
 
-from app.db.models import Software
+from datetime import datetime, timedelta
+
+from app.db.models import Asset, InventorySnapshot, Software
+from app.domain.software_policy import other_software_reason
+from app.services.software_aggregation import consolidate_software
 
 
 def software_document(row: Software) -> dict:
@@ -36,3 +40,19 @@ def software_document(row: Software) -> dict:
         "observation_status": row.observation_status or "UNKNOWN",
     }
 
+
+
+def inventory_software(asset: Asset, snapshot: InventorySnapshot, reference_time: datetime) -> list[dict]:
+    stale = (
+        asset.last_scan_status in {"FAILED", "AUTH_FAILED", "UNREACHABLE", "TIMEOUT", "CANCELLED"}
+        or snapshot.collected_at < reference_time - timedelta(seconds=asset.scan_interval)
+    )
+    software = consolidate_software(snapshot.payload.get("software", []))
+    return [
+        {
+            **item,
+            **({"observation_status": "STALE"} if stale else {}),
+            "other_software_reason": other_software_reason(item),
+        }
+        for item in software
+    ]

@@ -86,9 +86,6 @@ class WinRMConnection(Connection):
         """
         Establishes a WinRM/WSMan connection and initializes a PSRP
         runspace.
-
-        A small PowerShell command is executed as a connectivity/auth
-        test.
         """
 
         if self._connected:
@@ -138,27 +135,6 @@ class WinRMConnection(Connection):
 
         try:
             self.runspace.open()
-
-            # Connectivity/authentication test.
-            ps = PowerShell(self.runspace)
-
-            ps.add_cmdlet("Write-Output")
-            ps.add_argument(
-                "$PSVersionTable.PSVersion.ToString()"
-            )
-
-            ps.invoke()
-
-            if ps.had_errors:
-                errors = "\n".join(
-                    str(error)
-                    for error in ps.streams.error
-                )
-
-                raise RuntimeError(
-                    f"WinRM PowerShell initialization failed: {errors}"
-                )
-
         except Exception:
             self._close_sync()
             raise

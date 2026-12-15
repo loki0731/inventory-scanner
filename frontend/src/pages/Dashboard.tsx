@@ -10,6 +10,11 @@ import { Loader } from '../components/common/Loader';
 type DashboardData = {
   total_assets: number;
   healthy_assets: number;
+  discovery_candidates: number;
+  partial_assets: number;
+  stale_assets: number;
+  failed_assets: number;
+  failures_by_status: Record<string, number>;
   never_scanned: number;
   total_software: number;
 };
@@ -45,7 +50,12 @@ export function Dashboard() {
 
   const metrics: [string, number, string, string][] = [
     ['Total Assets', data.total_assets, 'Registered targets', ''],
-    ['Healthy', data.healthy_assets, 'Last known scan healthy', 'good'],
+    ['Candidates', data.discovery_candidates, 'Awaiting verified inventory', ''],
+    ['Current complete', data.healthy_assets, 'Verified scan coverage', 'good'],
+    ['Current partial', data.partial_assets, 'Incomplete scan coverage', 'warn'],
+    ['Stale inventory', data.stale_assets, 'Expired or latest attempt failed', 'warn'],
+    ['Failed attempts', data.failed_assets, Object.entries(data.failures_by_status).map(([status, count]) =>
+      `${formatStatus(status)} ${count}`).join(', ') || 'No recent failures', 'warn'],
     ['Never Scanned', data.never_scanned, 'Awaiting first scan', 'warn'],
     ['Software', data.total_software, 'Active inventory items', ''],
   ];
@@ -58,7 +68,7 @@ export function Dashboard() {
           <p>Current state across registered assets.</p>
         </div>
         <div className="actions">
-          {canExport && <button onClick={() => navigate('/export')}>Export JSON</button>}
+          {canExport && <button onClick={() => navigate('/software/export')}>CVE Monitor JSON</button>}
           {canAssets && <button onClick={() => navigate('/assets')}>Manage assets →</button>}
         </div>
       </div>

@@ -1,12 +1,19 @@
 # Architecture
 
-The scanner is a modular monolith. Its hard boundary is **asset inventory**, not vulnerability assessment.
+Kage Inventory is a modular monolith for credentialed asset inventory. The FastAPI backend orchestrates collection and persists results in PostgreSQL. The React interface reads the same API as integrations.
 
-`Asset -> ScanService -> Connection -> Collectors -> RawInventory -> Normalizer -> InventoryService/DB -> Diff/History -> API/Export/UI`
+```mermaid
+flowchart LR
+    Task["Task or schedule"] --> Queue["PostgreSQL scan queue"]
+    Queue --> Worker["Inventory worker"]
+    Worker --> Collector["SSH or WinRM collectors"]
+    Collector --> Snapshot["Normalized snapshot"]
+    Snapshot --> Registry["Software registry and changes"]
+    Snapshot --> Json["CVE Monitor JSON"]
+    Registry --> Reports["Software reports"]
+```
 
-Connections and collectors are interfaces. Collectors return domain data and do not access PostgreSQL. The scan service owns orchestration, status, timeout and persistence. Scheduler calls the same scan engine as manual scans.
-
-No CVE, NVD, CPE, CVSS, KEV, Telegram or vulnerability matching code is part of this product.
+Collectors return domain data to the scan service. The scan service handles orchestration, timeouts, status, and persistence. Scheduled and manual runs share the same engine. CVE Monitor consumes exported inventory for vulnerability assessment.
 
 ## Scan jobs
 
@@ -40,3 +47,20 @@ Operators download a validated [inventory JSON file](cve-monitor-integration.md)
 and import it manually. The [import brief](cve-monitor-tz.md) describes the
 consumer changes. Previous feed data remains stored for upgrades. The application
 has no feed endpoints and no feed writers.
+
+## Collection profiles and verification
+
+Scan tasks expand configured addresses and collect through the selected credentials. Connection checks open the target transport, authenticate, run a fixed read-only identity command, and parse the result. The scan task view supports checks for selected targets. Discovery records authenticated host identities. Software and full inventory profiles produce snapshots.
+
+Use a network segment to keep overlapping address spaces distinct. Updating an existing asset address preserves the asset ID and records the previous address. Both asset histories are available after a review.
+
+Windows targets accept configured local executable files or directories for portable software. The asset overview lists the roots actually checked, file counts and scope errors when present in the snapshot. Installer dates and sizes only appear when the original metadata supplies them. The timestamp in Last seen records collection.
+
+## Segment workers and data exchange
+
+The controller accepts remote inventory workers over HTTPS. Set `REMOTE_WORKER_TOKENS` to a JSON object mapping segment names to strong worker tokens. These segments are claimed by their configured workers. `SEGMENT_SCAN_LIMITS` maps segment names to maximum concurrent inventory jobs. Task-level limits and weekly schedules are available in the scan task editor.
+
+Run the backend image with `python -m app.segment_worker` on a machine in the segment. Supply `KAGE_CONTROLLER_URL`, `KAGE_WORKER_SEGMENT`, `KAGE_WORKER_ID`, and `KAGE_WORKER_TOKEN` in that worker's environment. Use the controller's trusted HTTPS endpoint. Credentials sent to the worker are only the credentials selected for the claimed job. A lost worker lease appears as a failed scan.
+
+
+Set `CVE_MONITOR_IMPORT_URL` to the full inventory import endpoint, for example `https://monitor.example/api/v1/inventory/imports`. If required by the endpoint, set `CVE_MONITOR_TOKEN`. New snapshots are queued for delivery. Retries reuse the snapshot's export identifier and contents. Manual JSON export remains available.

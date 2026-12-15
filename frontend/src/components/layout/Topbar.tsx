@@ -10,7 +10,6 @@ export function Topbar() {
         <h1>{section?.title ?? 'Kage Inventory'}</h1>
         <span>Independent credentialed asset inventory</span>
       </div>
-      <div className="live"><i /> System connected</div>
     </header>
   );
 }

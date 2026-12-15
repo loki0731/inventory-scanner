@@ -17,12 +17,15 @@ from app.api.scans import router as scans_router
 from app.api.scan_tasks import router as scan_tasks_router
 from app.api.inventory import router as inventory_router
 from app.api.inventory_export import router as inventory_export_router
+from app.api.software_registry import exports as software_registry_exports, router as software_registry_router
 from app.api.dashboard import router as dashboard_router
 from app.api.audit import router as audit_router
+from app.api.workers import router as workers_router
 from app.core.config import settings
 from app.core.logging import configure_logging
 from app.db.database import engine, scan_lock_engine
 from app.scheduler.scheduler import start_scheduler, stop_scheduler
+from app.services.cve_delivery import delivery_worker
 from app.services.scan_queue import recover_abandoned_scans, scan_worker
 
 logger = logging.getLogger(__name__)
@@ -35,6 +38,7 @@ async def lifespan(app: FastAPI):
     try:
         start_scheduler()
         async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(delivery_worker(stopping), name="cve-delivery")
             tasks.create_task(recover_abandoned_scans(stopping), name="scan-recovery")
             for index in range(settings.max_concurrent_scans):
                 tasks.create_task(scan_worker(stopping), name=f"scan-worker-{index}")
@@ -66,8 +70,11 @@ routers = [
     scan_tasks_router,
     inventory_router,
     inventory_export_router,
+    software_registry_router,
+    software_registry_exports,
     dashboard_router,
     audit_router,
+    workers_router,
 ]
 
 for router in routers:

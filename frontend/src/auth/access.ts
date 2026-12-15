@@ -21,7 +21,12 @@ export const sections = [
   { path: '/credentials', title: 'Credentials', icon: '◆', permission: 'credentials:read' },
   { path: '/scans', title: 'Scan Tasks', icon: '◷', permission: 'scans:read' },
   { path: '/inventory', title: 'Inventory', icon: '☷', permission: 'inventory:read' },
-  { path: '/export', title: 'Inventory Export', icon: '↓', permission: 'exports:read' },
+  { path: '/software', title: 'Software Inventory', icon: '▤', permission: 'inventory:read' },
   { path: '/audit', title: 'Audit Log', icon: '≡', permission: 'audit:read' },
   { path: '/access', title: 'Access management', icon: '⚿', permission: 'access:manage' },
 ] as const;
+
+export function sectionDestination(identity: Identity | null, section: typeof sections[number]) {
+  if (allows(identity, section.permission)) return section.path;
+  if (section.path === '/software' && allows(identity, 'exports:read')) return '/software/export';
+}

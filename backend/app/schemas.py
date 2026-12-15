@@ -51,7 +51,14 @@ class WeeklySchedule(BaseModel):
         return value
 
 
-class BulkScanCreate(BaseModel):
+class InventoryTargetOptions(BaseModel):
+    segment: Label = "default"
+    portable_paths: list[Annotated[str, Field(min_length=4, max_length=512, pattern=r"^[a-zA-Z]:[\\/][^<>|?*\x00-\x1f]+$")]] = Field(
+        default_factory=list, max_length=12,
+    )
+
+
+class BulkScanCreate(InventoryTargetOptions):
     targets: str = Field(min_length=1, max_length=65536)
     platform: Platform
     credential_id: int = Field(gt=0)
@@ -59,7 +66,7 @@ class BulkScanCreate(BaseModel):
     tags: list[Label] = Field(default_factory=list, max_length=50)
 
 
-class AssetBase(BaseModel):
+class AssetBase(InventoryTargetOptions):
     hostname: str = Field(min_length=1, max_length=255)
     fqdn: str | None = Field(None, max_length=255)
     ip_address: IPvAnyAddress
@@ -77,7 +84,7 @@ class AssetCreate(AssetBase):
     pass
 
 
-class AssetUpdate(BaseModel):
+class AssetUpdate(InventoryTargetOptions):
     hostname: str | None = Field(None, min_length=1, max_length=255)
     fqdn: str | None = Field(None, max_length=255)
     ip_address: IPvAnyAddress | None = None
@@ -92,6 +99,7 @@ class AssetUpdate(BaseModel):
 
 
 class AssetOut(AssetBase):
+    address_history: list[dict] = Field(default_factory=list)
     id: int
     ip_address: str
     last_scan_at: datetime | None
@@ -145,6 +153,7 @@ class CredentialOut(BaseModel):
 
 
 class ScanOut(BaseModel):
+    diagnostics: list[dict] = Field(default_factory=list)
     target_hostname: str | None = None
     target_ip: str | None = None
     id: int
@@ -179,6 +188,10 @@ class InventoryEventOut(BaseModel):
 
 
 class DashboardOut(BaseModel):
+    discovery_candidates: int = 0
+    partial_assets: int = 0
+    stale_assets: int = 0
+    failures_by_status: dict[str, int] = Field(default_factory=dict)
     total_assets: int
     healthy_assets: int
     failed_assets: int

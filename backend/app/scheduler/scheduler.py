@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from app.core.config import settings
 from app.db.database import SessionLocal
-from app.db.models import Asset
+from app.db.models import Asset, ScanTask
 from app.services.catalogue_lock import lock_catalogue
 from app.services.scan_queue import ActiveScanError, enqueue_scan
 
@@ -50,10 +50,42 @@ async def scheduled_scan_pass():
             log.exception("Could not schedule scan for asset %s", asset_id)
 
 
+async def scheduled_task_pass():
+    from app.api.scan_tasks import select_task_targets, start_run, task_has_active_run
+    from fastapi import HTTPException
+
+    async with SessionLocal() as db:
+        tasks = (await db.scalars(select(ScanTask))).all()
+    for task in tasks:
+        schedule = task.configuration.get("schedule")
+        slot = scheduled_slot(schedule, datetime.now(timezone.utc)) if schedule else None
+        if slot is None or (task.last_scheduled_at and task.last_scheduled_at >= slot):
+            continue
+        try:
+            async with SessionLocal.begin() as db:
+                await lock_catalogue(db)
+                current = await db.get(ScanTask, task.id, with_for_update=True)
+                if not current or current.configuration.get("schedule") != schedule:
+                    continue
+                if current.last_scheduled_at and current.last_scheduled_at >= slot:
+                    continue
+                if not await task_has_active_run(db, current.id):
+                    await start_run(db, current, select_task_targets(current.configuration["targets"]))
+                    current.last_scheduled_at = slot
+        except HTTPException as error:
+            log.warning("Scheduled task %s could not start: %s", task.id, error.detail)
+        except Exception:
+            log.exception("Could not schedule task %s", task.id)
+
+
 def start_scheduler():
     scheduler.add_job(
         scheduled_scan_pass, "interval", seconds=settings.scheduler_interval,
         id="inventory-scheduler", replace_existing=True, coalesce=True, max_instances=1,
+    )
+    scheduler.add_job(
+        scheduled_task_pass, "interval", seconds=settings.scheduler_interval,
+        id="task-scheduler", replace_existing=True, coalesce=True, max_instances=1,
     )
     scheduler.start()
 

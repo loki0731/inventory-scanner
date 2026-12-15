@@ -1,7 +1,7 @@
-# Inventory JSON Schema v1.0
+# Inventory data formats
 
-The top-level document contains `schema_version`, `scanner`, `scan`, `asset`, `system`, `software`, and `updates`.
+Kage Inventory stores a scan snapshot with scanner and scan metadata, asset identity and operating system, system and network information, software, updates, and coverage for the sources read during the scan. A snapshot can preserve previous observations when a later collection cannot verify a source.
 
-Software identity is based on normalized name plus source, architecture and ecosystem. `vendor` is factual vendor metadata; it is not a CPE vendor mapping. `evidence` records how the item was observed.
+Raw software identity combines the normalized name, source, architecture, and ecosystem. The publisher comes from inventory evidence. The [global software registry](software-inventory.md) consolidates these observations for product, vendor, and installation views.
 
-Minor schema versions must remain backward compatible. Breaking changes require a new major version.
+The separate [CVE Monitor download](cve-monitor-integration.md) has its own versioned [JSON Schema](schemas/inventory-export-1.0.json). Additive schema changes must remain compatible with existing consumers. Breaking contract changes require a new major version.

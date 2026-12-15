@@ -1,24 +1,31 @@
 import { Asset } from '../../types';
 import { fmt, formatStatus, isCollectedScan, statusClass } from '../../utils/format';
 import { Empty } from '../common/Empty';
+import { ItemSelection, PageSelection, RowSelection } from '../common/BulkDelete';
 
 type Props = {
   rows: Asset[];
+  selection?: RowSelection;
   onEdit?: (asset: Asset) => void;
   onDelete?: (asset: Asset) => Promise<void>;
   onInventory: (asset: Asset) => void;
 };
 
-export function AssetTable({ rows, onEdit, onDelete, onInventory }: Props) {
+export function AssetTable({ rows, selection, onEdit, onDelete, onInventory }: Props) {
   return (
     <div className="table-wrap workspace-table">
       <table className="compact-table">
-        <thead><tr><th>Asset</th><th>Projects / tags</th><th>Platform</th><th>Last inventory</th><th aria-label="Actions" /></tr></thead>
+        <thead><tr>
+          {selection && <PageSelection items={rows.map((asset) => ({ id: asset.id, label: asset.hostname }))} selection={selection} />}
+          <th>Asset</th><th>Projects / tags</th><th>Platform</th><th>Last inventory</th><th aria-label="Actions" /></tr></thead>
         <tbody>
           {rows.map((asset) => {
             const metadata = [...new Set([asset.ip_address, asset.fqdn].filter((value) => value && value !== asset.hostname))];
             return (
               <tr key={asset.id}>
+                {selection && <td className="bulk-select-cell">
+                  <ItemSelection item={{ id: asset.id, label: asset.hostname }} selection={selection} />
+                </td>}
                 <td>
                   <button className="table-link" onClick={() => onInventory(asset)}>{asset.hostname}</button>
                   {metadata.length > 0 && <small className="cell-meta">{metadata.join(' · ')}</small>}
@@ -44,7 +51,7 @@ export function AssetTable({ rows, onEdit, onDelete, onInventory }: Props) {
               </tr>
             );
           })}
-          {!rows.length && <tr><td colSpan={5}><Empty text="No matching assets" /></td></tr>}
+          {!rows.length && <tr><td colSpan={selection ? 6 : 5}><Empty text="No matching assets" /></td></tr>}
         </tbody>
       </table>
     </div>

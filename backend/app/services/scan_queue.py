@@ -2,19 +2,22 @@
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from time import monotonic
+from uuid import uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.core.config import settings
 from app.db.database import SessionLocal, scan_lock_engine
-from app.db.models import ACTIVE_SCAN_PREDICATE, QUEUED_SCAN_PREDICATE, Asset, Scan, ScanTaskRun, ScanTaskTarget
+from app.db.models import ACTIVE_SCAN_PREDICATE, Asset, Scan, ScanTaskRun, ScanTaskTarget
 from app.services.catalogue_lock import lock_catalogue
 from app.domain.task_credentials import task_credential_ids
 from app.services.audit import audit
-from app.services.scan_service import ScanResult, collect_scan, save_inventory, save_unavailable_inventory
+from app.services.scan_service import ScanResult, collect_scan, save_inventory, save_unavailable_inventory, scan_trace
 from app.services.task_results import save_task_target
 
 logger = logging.getLogger(__name__)
@@ -43,9 +46,9 @@ def _try_asset_lock(asset_id: int):
     return select(func.pg_try_advisory_xact_lock(_ASSET_LOCK_NAMESPACE, asset_id))
 
 
-async def enqueue_scan(db: AsyncSession, asset_id: int) -> int:
+async def enqueue_scan(db: AsyncSession, asset_id: int, *, profile: str = "full_inventory") -> int:
     scan_id = await db.scalar(
-        insert(Scan).values(asset_id=asset_id, status="QUEUED")
+        insert(Scan).values(asset_id=asset_id, status="QUEUED", profile=profile)
         .on_conflict_do_nothing(
             index_elements=[Scan.asset_id], index_where=ACTIVE_SCAN_PREDICATE,
         )
@@ -81,29 +84,56 @@ async def cancel_scan(scan_id: int) -> tuple[Scan | None, bool]:
                 scan.finished_at = scan.cancel_requested_at
                 scan.error = "Cancelled by user"
                 asset = await db.get(Asset, scan.asset_id)
-                asset.last_scan_status = scan.status
+                if scan.profile not in {"connection_check", "discovery"}:
+                    asset.last_scan_status = scan.status
             await save_task_target(db, scan)
             await audit(db, "scan.cancelled", "scan", scan.id)
         return scan, True
 
 
-async def claim_scan(lock_connection: AsyncConnection) -> Scan | None:
-    """Claim one row while retaining its asset lock until transport cleanup."""
+async def claim_scan(
+    lock_connection: AsyncConnection, *, segment: str | None = None, worker_id: str | None = None,
+) -> Scan | None:
+    """Claim a job with per-task and per-segment limits."""
     async with SessionLocal.begin() as db:
-        scan = await db.scalar(
-            select(Scan).where(QUEUED_SCAN_PREDICATE)
-            .order_by(Scan.id).limit(1).with_for_update(skip_locked=True)
+        # Serialize just the claim transaction so two workers cannot both take
+        # the final slot in a task or segment.
+        await db.execute(select(func.pg_advisory_xact_lock(_ASSET_LOCK_NAMESPACE, 0)))
+        running = aliased(Scan)
+        running_asset = aliased(Asset)
+        running_target = aliased(ScanTaskTarget)
+        segment_count = select(func.count()).select_from(running).join(
+            running_asset, running_asset.id == running.asset_id,
+        ).where(running.status == "RUNNING", running_asset.segment == Asset.segment).correlate(Asset).scalar_subquery()
+        task_count = select(func.count()).select_from(running).join(
+            running_target, running_target.scan_id == running.id,
+        ).where(running.status == "RUNNING", running_target.run_id == ScanTaskRun.id).correlate(ScanTaskRun).scalar_subquery()
+        segment_limit = case(settings.segment_scan_limits, value=Asset.segment, else_=settings.max_concurrent_scans) if settings.segment_scan_limits else settings.max_concurrent_scans
+        candidates = select(Scan).join(Asset, Asset.id == Scan.asset_id).outerjoin(
+            ScanTaskTarget, ScanTaskTarget.scan_id == Scan.id,
+        ).outerjoin(ScanTaskRun, ScanTaskRun.id == ScanTaskTarget.run_id).where(
+            Scan.status == "QUEUED",
+            segment_count < segment_limit,
+            task_count < func.coalesce(ScanTaskRun.configuration["max_concurrent"].as_integer(), settings.max_concurrent_scans),
         )
-        if scan is None:
-            return None
-        if not await lock_connection.scalar(_try_asset_lock(scan.asset_id)):
+        if segment is not None:
+            candidates = candidates.where(Asset.segment == segment)
+        elif settings.remote_worker_tokens:
+            candidates = candidates.where(Asset.segment.not_in(settings.remote_worker_tokens))
+        scan = await db.scalar(candidates.order_by(Scan.id).limit(1).with_for_update(of=Scan, skip_locked=True))
+        if scan is None or not await lock_connection.scalar(_try_asset_lock(scan.asset_id)):
             return None
 
         scan.status = "RUNNING"
         scan.started_at = _now()
+        if worker_id:
+            scan.worker_id = worker_id
+            scan.worker_claim = str(uuid4())
+            scan.worker_expires_at = scan.started_at + timedelta(seconds=90)
         asset = await db.get(Asset, scan.asset_id)
-        asset.last_scan_attempt_at = scan.started_at
-        asset.last_scan_status = scan.status
+        if scan.profile not in {"connection_check", "discovery"}:
+            asset.last_scan_attempt_at = scan.started_at
+            asset.last_scan_status = scan.status
         await save_task_target(db, scan)
         return scan
 
@@ -113,7 +143,8 @@ def _requeue(scan: Scan, asset: Asset) -> None:
     scan.started_at = None
     scan.finished_at = None
     scan.error = None
-    asset.last_scan_status = scan.status
+    if scan.profile not in {"connection_check", "discovery"}:
+        asset.last_scan_status = scan.status
 
 
 async def recover_scans() -> None:
@@ -124,6 +155,8 @@ async def recover_scans() -> None:
             .order_by(Scan.id).with_for_update(skip_locked=True)
         )).all()
         for scan in scans:
+            if scan.worker_expires_at and scan.worker_expires_at > _now():
+                continue
             if not await db.scalar(_try_asset_lock(scan.asset_id)):
                 continue
             asset = await db.get(Asset, scan.asset_id)
@@ -131,7 +164,16 @@ async def recover_scans() -> None:
                 scan.status = "CANCELLED"
                 scan.finished_at = _now()
                 scan.error = "Cancelled by user"
-                asset.last_scan_status = scan.status
+                if scan.profile not in {"connection_check", "discovery"}:
+                    asset.last_scan_status = scan.status
+            elif scan.worker_claim:
+                scan.status = "FAILED"
+                scan.finished_at = _now()
+                scan.error = "Segment worker lease expired"
+                scan.worker_claim = None
+                scan.worker_expires_at = None
+                if scan.profile not in {"connection_check", "discovery"}:
+                    asset.last_scan_status = scan.status
             else:
                 _requeue(scan, asset)
             await save_task_target(db, scan)
@@ -141,7 +183,7 @@ async def recover_scans() -> None:
 
 async def _finish_scan(
     lock_connection: AsyncConnection, scan_id: int, result: ScanResult | None,
-    *, publish_unavailable: bool = True,
+    *, publish_unavailable: bool = True, worker_claim: str | None = None,
 ) -> None:
     # Commit the result in the transaction that owns the asset lock. The
     # savepoint allows a failed inventory write to be rolled back and retried
@@ -152,6 +194,8 @@ async def _finish_scan(
     ):
         scan = await db.get(Scan, scan_id, with_for_update=True)
         if scan is None or scan.status != "RUNNING":
+            return
+        if scan.worker_claim != worker_claim or (scan.worker_expires_at and scan.worker_expires_at <= _now()):
             return
         asset = await db.get(Asset, scan.asset_id)
 
@@ -165,14 +209,23 @@ async def _finish_scan(
         scan.status = result.status
         scan.finished_at = _now()
         scan.error = result.error
+        scan.worker_expires_at = None
+        scan.diagnostics = result.credential_attempts
         scan.collectors_ok = result.collectors_ok
         scan.collectors_failed = result.collectors_failed
-        asset.last_scan_status = result.status
+        probe = scan.profile in {"connection_check", "discovery"}
+        if not probe:
+            asset.last_scan_status = result.status
+        elif scan.profile == "discovery" and result.status == "SUCCESS" and asset.pending_discovery:
+            hostname = next((attempt.get("hostname") for attempt in result.credential_attempts if attempt.get("hostname")), None)
+            if hostname:
+                asset.hostname = hostname
+                asset.pending_discovery = False
         if result.payload is not None:
             scan.software_count = len(result.payload["software"])
             if result.status in _COMPLETED_STATUSES:
                 await save_inventory(db, scan, asset, result.payload)
-        elif publish_unavailable and not asset.pending_discovery and result.status in {"AUTH_FAILED", "UNREACHABLE", "TIMEOUT", "FAILED"}:
+        elif publish_unavailable and not probe and not asset.pending_discovery and result.status in {"AUTH_FAILED", "UNREACHABLE", "TIMEOUT", "FAILED"}:
             await save_unavailable_inventory(db, scan, asset)
 
         await save_task_target(db, scan, result.payload, result.credential_attempts)
@@ -201,9 +254,14 @@ async def _run_claim(
     # Each credential gets its own scan budget. Allow time for transport cleanup.
     budget = settings.scan_timeout * (count + 1 if count > 1 else 1)
     deadline = asyncio.get_running_loop().time() + budget
-    work = asyncio.create_task(
-        collect_scan(scan.id, scan.asset_id, scan.started_at), name=f"scan-{scan.id}",
-    )
+    trace = {"stage": "Scan configuration", "started": monotonic()}
+    context = scan_trace.set(trace)
+    try:
+        work = asyncio.create_task(
+            collect_scan(scan.id, scan.asset_id, scan.started_at), name=f"scan-{scan.id}",
+        )
+    finally:
+        scan_trace.reset(context)
     try:
         while True:
             if stopping.is_set():
@@ -217,7 +275,10 @@ async def _run_claim(
                 return ScanResult("CANCELLED", "Cancelled by user")
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
-                return ScanResult("TIMEOUT", f"Exceeded scan time budget ({budget}s)")
+                stage = trace["stage"]
+                return ScanResult("TIMEOUT", f"{stage}: exceeded scan time budget ({budget}s)", credential_attempts=[{
+                    "stage": stage, "status": "TIMEOUT", "duration_ms": round((monotonic() - trace["started"]) * 1000),
+                }])
             done, _ = await asyncio.wait({work}, timeout=min(remaining, _POLL_INTERVAL))
             if done and asyncio.get_running_loop().time() < deadline:
                 try:

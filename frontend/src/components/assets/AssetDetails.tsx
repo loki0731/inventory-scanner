@@ -1,29 +1,60 @@
+import { Link } from 'react-router-dom';
 import { useAccess } from '../../auth/access';
-import { formatSchedule } from '../../utils/format';
 import { useEffect, useState } from 'react';
 import { api } from '../../api/client';
-import { Asset, InventoryHistoryEvent } from '../../types';
-import { fmt, formatStatus, isCollectedScan, statusClass } from '../../utils/format';
+import { Asset, InventoryHistoryEvent, InventoryPayload } from '../../types';
+import { fmt, formatSchedule, formatStatus, isCollectedScan, statusClass } from '../../utils/format';
 import { Modal } from '../common/Modal';
-import { Empty } from '../common/Empty';
+import { Changes } from '../inventory/Changes';
 import { Loader } from '../common/Loader';
+import { SoftwareExport } from '../inventory/SoftwareExport';
+import { SoftwareTable } from '../inventory/SoftwareTable';
 
 export function AssetDetails({ id, onClose }: { id: number; onClose: () => void }) {
+  const canExport = useAccess('exports:read');
   const canInventory = useAccess('inventory:read');
-  const [a, setA] = useState<Asset>();
-  const [history, setHistory] = useState<InventoryHistoryEvent[]>([]);
+  const [asset, setAsset] = useState<Asset>();
+  const [inventory, setInventory] = useState<{ id: number; software: InventoryPayload['software']; history: InventoryHistoryEvent[] }>();
+  const [assetError, setAssetError] = useState('');
+  const [inventoryError, setInventoryError] = useState('');
+  const [showOther, setShowOther] = useState(false);
+  const [showExport, setShowExport] = useState(false);
 
   useEffect(() => {
-    Promise.all([
-      api<Asset>(`/assets/${id}`),
-      canInventory ? api<{ items: InventoryHistoryEvent[] }>(`/assets/${id}/inventory/history?limit=50`) : Promise.resolve({ items: [] }),
-    ]).then(([x, h]) => {
-      setA(x);
-      setHistory(h.items);
+    let current = true;
+    setAssetError('');
+    setInventoryError('');
+    setShowOther(false);
+    setShowExport(false);
+    api<Asset>(`/assets/${id}`).then((data) => {
+      if (current) setAsset(data);
+    }).catch((error: Error) => {
+      if (current) setAssetError(error.message);
     });
+    if (canInventory) {
+      Promise.all([
+        api<InventoryPayload>(`/assets/${id}/inventory`),
+        api<{ items: InventoryHistoryEvent[] }>(`/assets/${id}/inventory/history?limit=50`),
+      ]).then(([payload, history]) => {
+        if (current) setInventory({ id, software: payload.software, history: history.items });
+      }).catch((error: Error) => {
+        if (current) setInventoryError(error.message);
+      });
+    }
+    return () => { current = false; };
   }, [id, canInventory]);
 
-  if (!a) return <Modal title="Asset details" onClose={onClose}><Loader /></Modal>;
+  const a = asset?.id === id ? asset : undefined;
+  const details = inventory?.id === id ? inventory : undefined;
+  if (!a) return <Modal title="Asset details" onClose={onClose}>
+    {assetError ? <div className="alert error" role="alert">{assetError}</div> : <Loader />}
+  </Modal>;
+
+  const applications = details?.software.filter((item) => !item.other_software_reason) ?? [];
+  const otherSoftware = details?.software.filter((item) => item.other_software_reason) ?? [];
+
+  if (showExport) return <SoftwareExport assetId={id} hostname={a.hostname}
+    initialGroup={showOther ? 'other' : 'applications'} onClose={() => setShowExport(false)} />;
 
   return (
     <Modal title={a.hostname} onClose={onClose} wide>
@@ -51,23 +82,26 @@ export function AssetDetails({ id, onClose }: { id: number; onClose: () => void 
           <code>{a.inventory_fingerprint || '—'}</code>
         </div>
       </div>
-      <div className="subsection">
-        <h3>Recent inventory changes</h3>
-        {history.length ? (
-          <div className="change-list">
-            {history.map((x) => (
-              <div key={x.id}>
-                <span className={`event event-${x.event_type}`}>{x.event_type}</span>
-                <strong>{x.name}</strong>
-                <span>{x.old_version || '—'} → {x.new_version || '—'}</span>
-                <small>{fmt(x.occurred_at)}</small>
-              </div>
-            ))}
+      {canExport && <div className="subsection"><button type="button" onClick={() => setShowExport(true)}>Export software</button></div>}
+      {canInventory && <section className="subsection">
+        {inventoryError ? <div className="alert error" role="alert">{inventoryError}</div> : details ? <>
+          <div className="tabs" aria-label="Software">
+            <button type="button" aria-pressed={!showOther} className={!showOther ? 'tab-active' : ''} onClick={() => setShowOther(false)}>
+              Applications <em>{applications.length}</em>
+            </button>
+            <button type="button" aria-pressed={showOther} className={showOther ? 'tab-active' : ''} onClick={() => setShowOther(true)}>
+              Other software <em>{otherSoftware.length}</em>
+            </button>
           </div>
-        ) : (
-          <Empty text="No inventory changes recorded" />
-        )}
-      </div>
+          <SoftwareTable assetId={id} key={id + ':' + showOther} software={showOther ? otherSoftware : applications}
+            empty={showOther ? "No other software recorded" : "No applications recorded"} />
+        </> : <Loader />}
+      </section>}
+      {canInventory && details && <div className="subsection">
+        <h3>Recent inventory changes</h3>
+        <Link to={'/software?view=changes&asset=' + id}>View software history</Link>
+        <Changes events={details.history} empty="No inventory changes recorded" />
+      </div>}
     </Modal>
   );
 }

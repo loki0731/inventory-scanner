@@ -64,7 +64,7 @@ try {
 Get-ItemProperty $paths -ErrorAction SilentlyContinue |
     Where-Object { $_.DisplayName -and $_.DisplayName -notmatch '^KB\d+' } |
     Select-Object DisplayName,DisplayVersion,Publisher,InstallDate,
-                  InstallLocation,URLInfoAbout,PSChildName,PSPath |
+                  InstallLocation,URLInfoAbout,PSChildName,PSPath,EstimatedSize,SystemComponent,ParentKeyName,ParentDisplayName |
     ConvertTo-Json -Compress -Depth 3
 """
 

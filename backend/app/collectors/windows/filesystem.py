@@ -8,12 +8,13 @@ windows.filesystem — Portable и незарегистрированное ПО
   - Бессмысленные однословные внутренние компоненты: hash, trac, perl, extdst
   - Дубли по директории и нормализованному имени (1C/1С)
 """
+import base64
 import json
 import logging
 import re
 
 from app.collectors.base import Collector
-from app.domain.inventory import RawInventory, SoftwareItem
+from app.domain.inventory import CollectionStatus, RawInventory, SoftwareItem
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +66,8 @@ class WindowsFilesystemCollector(Collector):
 
     _PS = r"""
 $ErrorActionPreference = 'SilentlyContinue'
+$configured = @((ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__CONFIGURED_PATHS__')))))
+$scope = [System.Collections.Generic.List[object]]::new()
 
 $stdDirs = @(
     $env:ProgramFiles,
@@ -112,13 +115,24 @@ $seenDirs = [System.Collections.Generic.HashSet[string]]::new(
 $result = [System.Collections.Generic.List[object]]::new()
 
 function Process-Dir {
-    param([string]$Dir, [int]$Depth)
-    Get-ChildItem -Path $Dir -Recurse -Depth $Depth -Filter '*.exe' `
-        -File -ErrorAction SilentlyContinue |
+    param([string]$Dir, [int]$Depth, [bool]$Exact = $false)
+    $readErrors = @()
+    $root = Get-Item -LiteralPath $Dir -ErrorAction SilentlyContinue -ErrorVariable readErrors
+    if (-not $root) {
+        $scope.Add([pscustomobject]@{path=$Dir;status='UNAVAILABLE';entries=0;errors=$readErrors.Count})
+        return
+    }
+    $files = if ($root.PSIsContainer) {
+        Get-ChildItem -LiteralPath $Dir -Recurse -Depth $Depth -Filter '*.exe' -File -ErrorAction SilentlyContinue -ErrorVariable +readErrors
+    } elseif ($Exact -and $root.Extension -eq '.exe') { $root }
+    $status = if ($readErrors.Count) { 'PARTIAL' } else { 'SUCCESS' }
+    $scope.Add([pscustomobject]@{path=$Dir;status=$status;entries=@($files).Count;errors=$readErrors.Count;depth=$Depth})
+    $files |
     ForEach-Object {
         $exePath = $_.FullName
         $exeDir  = $_.DirectoryName
-        if (-not $seenDirs.Add($exeDir)) { return }
+        $key = if ($Exact) { $exePath } else { $exeDir }
+        if (-not $seenDirs.Add($key)) { return }
 
         $vi      = $_.VersionInfo
         $product = if ($vi.ProductName) { $vi.ProductName.Trim() } else { $null }
@@ -126,6 +140,7 @@ function Process-Dir {
         $company = if ($vi.CompanyName)  { $vi.CompanyName.Trim()  } else { $null }
         $fver    = if ($vi.FileVersion)  { $vi.FileVersion.Trim()  } else { '' }
 
+        if (-not $product -and $Exact) { $product = $_.BaseName }
         if (-not $product) {
             $mainExe = Get-MainExe -Dir $exeDir
             if (-not $mainExe -or $mainExe.FullName -ne $exePath) { return }
@@ -148,31 +163,39 @@ function Process-Dir {
     }
 }
 
+foreach ($dir in $configured) { if ($dir) { Process-Dir $dir 2 $true } }
 foreach ($dir in $stdDirs)     { if ($dir -and (Test-Path $dir)) { Process-Dir $dir 3 } }
 foreach ($dir in $appDataDirs) { if ($dir -and (Test-Path $dir)) { Process-Dir $dir 2 } }
 foreach ($dir in $customDirs)  { if (Test-Path $dir) { Process-Dir $dir 2 } }
 
-if ($result.Count -gt 0) { $result | ConvertTo-Json -Compress -Depth 2 }
-else { Write-Output '[]' }
+[pscustomobject]@{software=@($result.ToArray());paths=@($scope.ToArray())} | ConvertTo-Json -Compress -Depth 4
 """
 
-    async def collect(self, connection, inventory: RawInventory) -> None:
+    async def collect(self, connection, inventory: RawInventory) -> CollectionStatus | None:
+        encoded = base64.b64encode(json.dumps(inventory.portable_paths).encode()).decode()
         try:
-            raw = await connection.run(self._PS)
+            raw = await connection.run(self._PS.replace("__CONFIGURED_PATHS__", encoded))
         except Exception as exc:
             logger.warning("filesystem collector failed: %s", exc)
             raise
 
         raw = raw.strip()
-        if not raw or raw == "[]":
-            return
+        if not raw:
+            return None
 
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            logger.warning("filesystem: bad JSON (%s)", exc)
-            raise
-
+        data = json.loads(raw)
+        coverage = None
+        if isinstance(data, dict) and "software" in data:
+            paths = data.get("paths") or []
+            data = data["software"] or []
+            # The reported roots and traversal are bounded. Other user profiles
+            # and deeper paths may contain software outside that scope.
+            coverage = CollectionStatus.PARTIAL
+            inventory.coverage["filesystem"] = {
+                "collector": self.name, "status": coverage, "paths": paths,
+                "scope": "Configured paths and readable standard application folders",
+                "reason": "Bounded traversal of application folders",
+            }
         if isinstance(data, dict):
             data = [data]
 
@@ -255,3 +278,4 @@ else { Write-Output '[]' }
             "filesystem: +%d apps, skipped %d (noise/duplicates)",
             added, skipped,
         )
+        return coverage

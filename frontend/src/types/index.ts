@@ -14,6 +14,9 @@ export type Asset = {
   projects: string[];
   tags: string[];
   description?: string | null;
+  segment?: string;
+  portable_paths?: string[];
+  address_history?: { ip_address: string; segment: string; changed_at: string }[];
   last_scan_at?: string | null;
   last_scan_attempt_at?: string | null;
   last_scan_status?: string | null;
@@ -49,29 +52,44 @@ export type Scan = {
   collectors_failed: number;
 };
 
+type SoftwareEvidence = {
+  credential_id?: number;
+  path?: string | null;
+  binary_path?: string | null;
+  install_location?: string | null;
+};
+
 export type SoftwareObservation = {
-  source?: string;
+  source?: string | null;
+  name?: string | null;
+  raw_name?: string | null;
   version?: string | null;
   raw_version?: string | null;
-  evidence?: { credential_id?: number } | null;
+  evidence?: SoftwareEvidence | null;
   observations?: SoftwareObservation[];
 };
 
 export type Software = {
   name: string;
   version: string;
+  raw_name?: string | null;
+  raw_version?: string | null;
   vendor?: string | null;
   source?: string | null;
   sources?: string[];
   package_source?: string | null;
   ecosystem?: string | null;
   architecture?: string | null;
-  evidence?: unknown;
+  evidence?: SoftwareEvidence | null;
   observations?: SoftwareObservation[];
   purl?: string | null;
   source_package?: string | null;
   version_upstream?: string | null;
   observation_status?: string | null;
+  installation_date?: string | null;
+  installed_size_bytes?: number | null;
+  field_sources?: Record<string, { source: string; reason: string }>;
+  other_software_reason?: string | null;
   first_seen?: string;
   last_seen?: string;
 };
@@ -106,7 +124,10 @@ export type InventoryPayload = {
   capabilities?: { name: string; display_name?: string; state?: string; version?: string }[];
   drivers?: { name: string; provider?: string; version?: string; class?: string }[];
   services?: { name: string; display_name?: string; state?: string; start_mode?: string; product_name?: string }[];
-  coverage?: Record<string, { status: string; collector?: string }>;
+  coverage?: Record<string, {
+    status: string; collector?: string; scope?: string; reason?: string; duration_ms?: number; observations?: number;
+    paths?: { path: string; status: string; entries?: number; errors?: number }[];
+  }>;
   schema_version?: string;
   software: Software[];
 };
@@ -122,7 +143,14 @@ export type AuditEvent = {
 };
 
 export type Paginated<T> = { items: T[]; total?: number };
+export type CollectionProfile = 'discovery' | 'connection_check' | 'software_inventory' | 'full_inventory';
+
 export type ScanTaskSettings = {
+  segment?: string;
+  portable_paths?: string[];
+  profile?: CollectionProfile;
+  schedule?: WeeklySchedule | null;
+  max_concurrent?: number;
   name: string;
   targets: string;
   platform: 'linux' | 'windows';
@@ -145,6 +173,8 @@ export type ScanTargetResult = {
   status: string;
   error: string | null;
   result: {
+    worker_id?: string | null;
+    credential_attempts?: (Partial<ConnectionCheck> & { stage?: string; error?: string; duration_ms?: number; status?: string })[];
     hostname?: string | null;
     started_at?: string | null;
     finished_at?: string | null;
@@ -158,4 +188,11 @@ export type ScanTask = ScanTaskSettings & {
   id: number;
   created_at: string;
   latest_run?: ScanTaskRun | null;
+};
+
+export type ConnectionCheck = {
+  ip_address: string;
+  credential_id: number;
+  hostname: string | null;
+  stages: { stage: string; status: string; duration_ms: number | null }[];
 };

@@ -9,6 +9,7 @@ import { AssetModal } from '../components/assets/AssetModal';
 import { AssetDetails } from '../components/assets/AssetDetails';
 import { Loader } from '../components/common/Loader';
 import { Pagination } from '../components/common/Pagination';
+import { BulkDelete, useRowSelection } from '../components/common/BulkDelete';
 import { ProjectHostPicker } from '../components/assets/ProjectHostPicker';
 
 type Projects = { items: { name: string; count: number }[]; unassigned: number };
@@ -31,6 +32,7 @@ export function Assets({ projectName }: { projectName?: string }) {
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState('');
   const [reload, bump] = useReload();
+  const selection = useRowSelection();
 
   useEffect(() => {
     if (projectName !== undefined || !canProjects) return;
@@ -63,12 +65,13 @@ export function Assets({ projectName }: { projectName?: string }) {
     return () => { current = false; clearTimeout(timer); };
   }, [reload, search, project, offset, limit]);
 
-  const chooseProject = (name: string | null) => { setProject(name); setOffset(0); };
+  const chooseProject = (name: string | null) => { setProject(name); setOffset(0); selection.clear(); };
   async function remove(asset: Asset) {
     if (!confirm(`Delete "${asset.hostname}" and its inventory history?`)) return;
     setErr('');
     try {
       await api(`/assets/${asset.id}`, { method: 'DELETE' });
+      selection.toggle([{ id: asset.id, label: asset.hostname }], false);
       bump();
     } catch (error) {
       setErr((error as Error).message);
@@ -109,10 +112,12 @@ export function Assets({ projectName }: { projectName?: string }) {
           <div className="list-toolbar">
             <h3>{projectName !== undefined ? 'Hosts' : project === null ? 'All assets' : project || 'Unassigned'}</h3>
             <input type="search" aria-label="Search assets" placeholder="Search hostname, IP, project or tag" value={search}
-              onChange={(e) => { setSearch(e.target.value); setOffset(0); }} />
+              onChange={(e) => { setSearch(e.target.value); setOffset(0); selection.clear(); }} />
           </div>
+          {canManage && <BulkDelete selection={selection} resource="assets" path={(id) => `/assets/${id}`}
+            consequence="Deleting an asset removes its inventory history from the workspace." onDeleted={bump} />}
           {loading ? <Loader /> : (
-            <AssetTable rows={rows} onEdit={canManage ? setModal : undefined} onDelete={canManage ? remove : undefined} onInventory={(a) => canInventory ? navigate(`/inventory/${a.id}${projectName === undefined ? '' : `?${new URLSearchParams({ project: projectName })}`}`) : navigate(`/assets/${a.id}`)} />
+            <AssetTable rows={rows} selection={canManage ? selection : undefined} onEdit={canManage ? setModal : undefined} onDelete={canManage ? remove : undefined} onInventory={(a) => canInventory ? navigate(`/inventory/${a.id}${projectName === undefined ? '' : `?${new URLSearchParams({ project: projectName })}`}`) : navigate(`/assets/${a.id}`)} />
           )}
           <Pagination offset={offset} limit={limit} total={total} onPage={setOffset}
             onLimit={(size) => { setLimit(size); setOffset(0); }} />

@@ -1,3 +1,5 @@
+from typing import Annotated
+
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -16,7 +18,11 @@ class Settings(BaseSettings):
     command_timeout: float = Field(default=30, gt=0)
     scan_timeout: float = Field(default=300, gt=0)
     scheduler_interval: int = Field(default=60, ge=10)
+    remote_worker_tokens: dict[str, SecretStr] = Field(default_factory=dict)
+    segment_scan_limits: dict[str, Annotated[int, Field(ge=1, le=100)]] = Field(default_factory=dict)
+    cve_monitor_import_url: str | None = None
+    cve_monitor_token: SecretStr | None = None
     scan_retention_days: int = Field(default=0, ge=0)
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", env_ignore_empty=True)
 
 settings = Settings()

@@ -14,6 +14,8 @@ type FormState = {
   projects: string[];
   tags: string;
   description: string;
+  segment: string;
+  portable_paths: string;
 };
 
 export function AssetModal({ asset, initialProject, onClose, onSaved }: { asset: Asset | null; initialProject?: string; onClose: () => void; onSaved: () => void }) {
@@ -31,9 +33,11 @@ export function AssetModal({ asset, initialProject, onClose, onSaved }: { asset:
           projects: initialProject && !asset.projects.includes(initialProject) ? [...asset.projects, initialProject] : asset.projects,
           tags: asset.tags.join(', '),
           description: asset.description || '',
+          segment: asset.segment || 'default',
+          portable_paths: asset.portable_paths?.join('\n') || '',
         }
       : {
-          hostname: '', fqdn: '', ip_address: '', platform: 'linux',
+          hostname: '', fqdn: '', ip_address: '', platform: 'linux', segment: 'default', portable_paths: '',
           credential_id: '', projects: initialProject ? [initialProject] : [], tags: '', description: '',
         }
   );
@@ -61,6 +65,7 @@ export function AssetModal({ asset, initialProject, onClose, onSaved }: { asset:
         fqdn: form.fqdn.trim() || null,
         credential_id: form.credential_id ? Number(form.credential_id) : null,
         tags: parseLabels(form.tags),
+        portable_paths: form.portable_paths.split('\n').map((path) => path.trim()).filter(Boolean),
       };
       if (asset) await api(`/assets/${asset.id}`, { method: 'PUT', body: JSON.stringify(payload) });
       else await api('/assets', { method: 'POST', body: JSON.stringify(payload) });
@@ -79,6 +84,13 @@ export function AssetModal({ asset, initialProject, onClose, onSaved }: { asset:
         <Field label="IP address">
           <input required value={form.ip_address} onChange={(e) => setForm({ ...form, ip_address: e.target.value })} />
         </Field>
+        <Field label="Network segment">
+          <input required maxLength={100} value={form.segment} onChange={(e) => setForm({ ...form, segment: e.target.value })} />
+        </Field>
+        {form.platform === 'windows' && <Field label="Portable software paths (one per line)" full>
+          <textarea rows={2} placeholder="C:\Tools\VNC\vncviewer.exe"
+            value={form.portable_paths} onChange={(e) => setForm({ ...form, portable_paths: e.target.value })} />
+        </Field>}
         <Field label="FQDN">
           <input value={form.fqdn} onChange={(e) => setForm({ ...form, fqdn: e.target.value })} />
         </Field>
@@ -91,7 +103,7 @@ export function AssetModal({ asset, initialProject, onClose, onSaved }: { asset:
         <Field label="Credential">
           <select value={form.credential_id} onChange={(e) => setForm({ ...form, credential_id: e.target.value })}>
             <option value="">No credential</option>
-            {creds.map((c) => <option key={c.id} value={c.id}>{c.name} · {c.type}</option>)}
+            {creds.filter((item) => form.platform === 'windows' ? item.type === 'winrm_password' : item.type.startsWith('ssh_')).map((c) => <option key={c.id} value={c.id}>{c.name} · {c.type}</option>)}
           </select>
         </Field>
         <Field label="Project membership" full>
