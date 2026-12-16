@@ -1,10 +1,10 @@
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { api, SoftwareReportFormat } from '../api/client';
+import { api, downloadReportFile, SoftwareReportFormat } from '../api/client';
 import { Loader } from '../components/common/Loader';
 import { Pagination } from '../components/common/Pagination';
-import { ReportWorkspace, reportExportsKey } from '../components/inventory/ReportWorkspace';
+import { ExportEntry, isExportActive, ReportWorkspace, reportExportsKey } from '../components/inventory/ReportWorkspace';
 import { FieldSelect, QueryGroup, ReportChoices, ReportColumns } from '../components/inventory/ReportControls';
 import {
   Choice, cleanGroup, Column, Condition, DocumentOptions, emptyGroup, Group, layouts, lines,
@@ -13,7 +13,7 @@ import {
 
 const documentDefaults: DocumentOptions = {
   page_size: 'auto', orientation: 'landscape', font_size: 9, auto_width: false, wrap: true,
-  include_row_numbers: false, repeat_table_header: true, cover_page: false,
+  include_row_numbers: false, repeat_table_header: true, cover_page: true,
   include_summary: true, include_filters: true, include_date: true, include_scope: true,
   freeze_header: true, auto_filter: true, page_numbers: true,
 };
@@ -83,6 +83,31 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
   const [working, setWorking] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState('');
+  const handledExport = useRef<number | undefined>(undefined);
+  const { data: latestExport, error: exportStatusError } = useQuery({
+    queryKey: [...reportExportsKey, 'job', jobId],
+    enabled: jobId !== undefined,
+    queryFn: ({ signal }) => api<ExportEntry>(REPORT_API + '/exports/' + jobId, { signal }),
+    refetchInterval: ({ state }) => state.status !== 'error' && state.data && isExportActive(state.data.status) ? 1200 : false,
+    retry: 2,
+  });
+
+  useEffect(() => {
+    if (jobId === undefined || handledExport.current === jobId) return;
+    if (!exportStatusError && (!latestExport || isExportActive(latestExport.status))) return;
+    handledExport.current = jobId;
+
+    if (exportStatusError || !latestExport?.download_available) {
+      setExportError(exportStatusError?.message || latestExport?.error ||
+        (latestExport?.status === 'Cancelled' ? 'Export cancelled.' : 'Report file is unavailable.'));
+      setExporting(false);
+      return;
+    }
+
+    void downloadReportFile(latestExport.id, latestExport.format)
+      .catch((error: Error) => setExportError(error.message))
+      .finally(() => setExporting(false));
+  }, [jobId, latestExport, exportStatusError]);
 
   const fields = metadata.fields;
   const softwareIds = activeSource.filters;
@@ -199,7 +224,8 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
       await queryClient.invalidateQueries({ queryKey: reportExportsKey });
     } catch (error) {
       setExportError((error as Error).message);
-    } finally { setExporting(false); }
+      setExporting(false);
+    }
   }
 
   const optionToggles: [keyof DocumentOptions, string][] = [
@@ -210,7 +236,8 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
   ];
   const widthCount = columns.length + (layout === 'matrix' ? matrixProducts.length : 0) + Number(options.include_row_numbers);
   return <div className="report-builder">
-    <ReportWorkspace configuration={serialized} ready={ready && !!preview} onLoad={loadConfiguration} jobId={jobId} />
+    <ReportWorkspace configuration={serialized} ready={ready && !!preview} onLoad={loadConfiguration}
+      latest={latestExport} exporting={exporting} />
     <div className="report-builder-grid">
       <div className="report-settings panel">
         <details open><summary>Report settings</summary><div className="report-fields">

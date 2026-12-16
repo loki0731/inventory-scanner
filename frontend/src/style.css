@@ -167,6 +167,14 @@ nav a.nav-active .nav-icon{color:var(--accent)}
   white-space:nowrap;
 }
 .panel>.table-wrap{overflow:auto}
+.audit-filters{display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px 14px;padding:10px 12px;border-bottom:1px solid var(--surface-divider)}
+.audit-search{display:flex;flex:0 1 36rem;flex-wrap:wrap;gap:8px;min-width:0}
+.audit-search input{flex:1 1 10rem;min-width:0}
+.audit-filters details[open]{flex:1 0 100%;min-width:0}
+.audit-filters summary{padding:8px 0;cursor:pointer;font-weight:650}
+.audit-filter-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr));gap:12px;margin:4px 0 10px}
+.audit-filter-grid label{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;min-width:0}
+.audit-filter-grid :is(input,select){min-width:0}
 .table-wrap{width:100%}
 table{width:100%;border-collapse:collapse;min-width:690px}
 th,td{padding:13px 15px;text-align:left;border-bottom:1px solid var(--border-soft);font-size:12px;vertical-align:middle}

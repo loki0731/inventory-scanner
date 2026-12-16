@@ -5,6 +5,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from sqlalchemy import Text, cast, func, or_
 
 from app.db.models import AuditEvent
+from app.services.audit import UNKNOWN_ACTOR
 from app.services.software_registry_query import text_match
 
 Term = Annotated[str, Field(max_length=255)]
@@ -15,7 +16,7 @@ class AuditQuery(BaseModel):
     since: AwareDatetime | None = None
     until: AwareDatetime | None = None
     actor: Term = ""
-    actor_type: Literal["", "user", "system", "scheduler", "service"] = ""
+    actor_type: Literal["", "user", "system", "scheduler", "service", "unknown"] = ""
     action: Term = ""
     event_code: Term = ""
     resource_type: Term = ""
@@ -37,6 +38,10 @@ def event_code(c):
     return func.coalesce(c.event_code, func.upper(func.replace(c.action, ".", "_")))
 
 
+def actor_type(c):
+    return func.coalesce(c.actor_type, UNKNOWN_ACTOR)
+
+
 def audit_conditions(c, query: AuditQuery):
     clauses = []
     if query.since:
@@ -44,7 +49,7 @@ def audit_conditions(c, query: AuditQuery):
     if query.until:
         clauses.append(c.occurred_at <= query.until)
     lookup = {
-        "actor_type": func.coalesce(c.actor_type, "system"), "event_code": event_code(c),
+        "actor_type": actor_type(c), "event_code": event_code(c),
         **{key: c[key] for key in ("action", "resource_type", "outcome", "request_id", "correlation_id", "source_ip")},
     }
     clauses.extend(value == getattr(query, key) for key, value in lookup.items() if getattr(query, key))

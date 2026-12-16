@@ -1,20 +1,19 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../api/client';
 import { AuditEvent } from '../types';
 import { fmt, statusClass } from '../utils/format';
 import { Empty } from '../components/common/Empty';
 import { Pagination } from '../components/common/Pagination';
-import { useAccess } from '../auth/access';
 
 const fields = [
-  ['q', 'Search'], ['since', 'From'], ['until', 'Through'], ['actor', 'Actor'],
+  ['since', 'From'], ['until', 'Through'], ['actor', 'Actor'],
   ['action', 'Action'], ['event_code', 'Event code'], ['resource_type', 'Resource type'],
   ['resource', 'Resource name or ID'], ['outcome', 'Outcome'], ['request_id', 'Request ID'],
   ['correlation_id', 'Correlation ID'], ['source_ip', 'Source IP'],
 ];
 const limit = 25;
+const actorTypes = ['user', 'system', 'scheduler', 'service', 'unknown'];
 
 export function Audit() {
   const [values, setValues] = useState<Record<string, string>>({});
@@ -22,8 +21,6 @@ export function Audit() {
   const [offset, setOffset] = useState(0);
   const [sort, setSort] = useState('occurred_at');
   const [direction, setDirection] = useState('desc');
-  const canReadInventory = useAccess('inventory:read');
-  const canExport = useAccess('exports:read');
   const filters = { ...applied, sort, direction };
   const page = useQuery({
     queryKey: ['audit-events', filters, offset],
@@ -34,31 +31,38 @@ export function Audit() {
   const title = ['Time', 'Actor', 'Action', 'Resource', 'Outcome'];
   const keys = ['occurred_at', 'actor_name', 'action', 'resource_type', 'outcome'];
   const setField = (key: string, value: string) => setValues((current) => ({ ...current, [key]: value }));
+  const activeFilters = Object.keys(applied).filter((key) => key !== 'q').length;
 
   return <>
     <div className="page-head">
       <div><h2>Audit Log <em>{page.data?.total ?? '—'}</em></h2></div>
-      {canReadInventory && canExport && <Link className="button"
-        to={'/reports?' + new URLSearchParams({ source: 'audit_log', audit: JSON.stringify(filters) })}>Open in Report Builder</Link>}
     </div>
     <section className="panel">
-      <form className="report-fields" onSubmit={(event) => {
+      <form className="audit-filters" onSubmit={(event) => {
         event.preventDefault();
         setApplied(Object.fromEntries(Object.entries(values).filter(([, value]) => value.trim()).map(([key, value]) =>
           [key, key === 'since' || key === 'until' ? new Date(value).toISOString() : value.trim()])));
         setOffset(0);
       }}>
-        <div className="report-field-grid">
-          {fields.map(([key, label]) => <label key={key}>{label}<input maxLength={255}
-            type={key === 'since' || key === 'until' ? 'datetime-local' : 'text'}
-            value={values[key] || ''} onChange={(event) => setField(key, event.target.value)} /></label>)}
-          <label>Actor type<select value={values.actor_type || ''} onChange={(event) => setField('actor_type', event.target.value)}>
-            <option value="">All actor types</option>
-            {['user', 'system', 'scheduler', 'service'].map((type) => <option key={type} value={type}>{type}</option>)}
-          </select></label>
+        <div className="audit-search">
+          <input type="search" aria-label="Search audit events" placeholder="Search audit events" maxLength={255}
+            value={values.q || ''} onChange={(event) => setField('q', event.target.value)} />
+          <button type="submit" className="primary">Search</button>
+          <button type="button" onClick={() => { setValues({}); setApplied({}); setOffset(0); }}>Reset</button>
         </div>
-        <div className="actions"><button type="submit" className="primary">Apply filters</button>
-          <button type="button" onClick={() => { setValues({}); setApplied({}); setOffset(0); }}>Reset</button></div>
+        <details>
+          <summary>Filters{activeFilters > 0 && ` (${activeFilters})`}</summary>
+          <div className="audit-filter-grid">
+            {fields.map(([key, label]) => <label key={key}>{label}<input maxLength={255}
+              type={key === 'since' || key === 'until' ? 'datetime-local' : 'text'}
+              value={values[key] || ''} onChange={(event) => setField(key, event.target.value)} /></label>)}
+            <label>Actor type<select value={values.actor_type || ''} onChange={(event) => setField('actor_type', event.target.value)}>
+              <option value="">All actor types</option>
+              {actorTypes.map((type) => <option key={type} value={type}>{type}</option>)}
+            </select></label>
+          </div>
+          <button type="submit">Apply filters</button>
+        </details>
       </form>
       {page.error && <div className="alert error" role="alert">{page.error.message}</div>}
       <div className="table-wrap">
@@ -70,7 +74,9 @@ export function Audit() {
             }}>{label}{sort === keys[index] ? direction === 'asc' ? ' ↑' : ' ↓' : ''}</button></th>)}<th>Details</th></tr></thead>
           <tbody>{rows.map((entry) => <tr key={entry.id}>
             <td>{fmt(entry.occurred_at)}</td>
-            <td>{entry.actor_name || '—'} <small className="cell-meta">{entry.actor_type}</small></td>
+            <td>{entry.actor_name || 'Unknown'}
+              {entry.actor_type && entry.actor_type !== 'unknown' && entry.actor_type !== entry.actor_name &&
+                <small className="cell-meta">{entry.actor_type}</small>}</td>
             <td>{entry.action}<small className="cell-meta">{entry.event_code}</small></td>
             <td>{entry.resource_type} {entry.resource_name || entry.resource_id || '—'}</td>
             <td><span className={statusClass(entry.outcome)}>{entry.outcome}</span></td>

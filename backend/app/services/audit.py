@@ -4,6 +4,8 @@ from ipaddress import ip_address
 from app.core.logging import clean_text, context, sanitize
 from app.db.models import AuditEvent
 
+UNKNOWN_ACTOR = "unknown"
+
 # Only safe, purpose-specific fields are allowed at the top level.
 METADATA_FIELDS = frozenset({
     "actor", "name", "old_name", "kind", "original", "canonical", "normalized", "status",
@@ -43,6 +45,9 @@ async def audit(db, action, resource_type, resource_id=None, outcome="success", 
     actor_id = actor_id if actor_id is not None else getattr(principal, "user_id", None)
     if not actor_type:
         actor_type = "user" if actor_id is not None else "service" if principal else active.get("actor_type", "system")
+    name = actor_name or getattr(principal, "username", None)
+    if not name and actor_type in {"system", "service", "scheduler"}:
+        name = actor_type
     address = active.get("source_ip")
     try:
         address = str(ip_address(address)) if address else None
@@ -53,6 +58,6 @@ async def audit(db, action, resource_type, resource_id=None, outcome="success", 
         resource_id=clean_text(str(resource_id), 128) if resource_id is not None else None,
         resource_name=clean_text(resource_name, 255) if resource_name else None,
         outcome=outcome, details=metadata(details), actor_type=actor_type, actor_id=actor_id,
-        actor_name=clean_text(actor_name or getattr(principal, "username", None) or actor_type, 128),
+        actor_name=clean_text(name, 128) if name else None,
         request_id=active.get("request_id"), correlation_id=active.get("correlation_id"), source_ip=address,
     ))

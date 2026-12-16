@@ -5,15 +5,16 @@ import { REPORT_API, ReportConfig } from './reportBuilder';
 
 type Template = { id: number; name: string; description: string; visibility: 'personal' | 'shared';
   configuration: ReportConfig; editable: boolean };
-type ExportEntry = { id: number; title: string; format: string; status: string; created_at: string;
+export type ExportEntry = { id: number; title: string; format: string; status: string; created_at: string;
   rows: number | null; assets: number | null; processed_rows: number; size_bytes: number | null;
   duration_ms: number | null; error: string | null; download_available: boolean };
 type Page<T> = { items: T[]; next_offset: number | null };
-const active = (status: string) => status === 'Pending' || status === 'Processing';
+export const isExportActive = (status: string) => status === 'Pending' || status === 'Processing';
 export const reportExportsKey = ['report-exports'];
 
-export function ReportWorkspace({ configuration, ready, onLoad, jobId }: {
-  configuration: string; ready: boolean; onLoad: (configuration: ReportConfig) => void; jobId?: number;
+export function ReportWorkspace({ configuration, ready, onLoad, latest, exporting }: {
+  configuration: string; ready: boolean; onLoad: (configuration: ReportConfig) => void;
+  latest?: ExportEntry; exporting: boolean;
 }) {
   const client = useQueryClient();
   const [templateOffset, setTemplateOffset] = useState(0);
@@ -34,13 +35,7 @@ export function ReportWorkspace({ configuration, ready, onLoad, jobId }: {
   const exports = useQuery({
     queryKey: [...reportExportsKey, exportOffset],
     queryFn: ({ signal }) => api<Page<ExportEntry>>(REPORT_API + '/exports?offset=' + exportOffset, { signal }),
-    refetchInterval: (query) => query.state.data?.items.some((entry) => active(entry.status)) ? 1500 : false,
-  });
-  const latest = useQuery({
-    queryKey: [...reportExportsKey, 'job', jobId],
-    enabled: jobId !== undefined,
-    queryFn: ({ signal }) => api<ExportEntry>(REPORT_API + '/exports/' + jobId, { signal }),
-    refetchInterval: (query) => query.state.data && !active(query.state.data.status) ? false : 1200,
+    refetchInterval: (query) => query.state.data?.items.some((entry) => isExportActive(entry.status)) ? 1500 : false,
   });
 
   async function perform(action: () => Promise<void>) {
@@ -90,11 +85,12 @@ export function ReportWorkspace({ configuration, ready, onLoad, jobId }: {
   }
 
   return <section className="panel report-workspace">
-    {latest.data && <div className="list-toolbar" role="status">
-      <span>{latest.data.title} · {latest.data.format.toUpperCase()} · {latest.data.status}
-        {latest.data.rows != null && active(latest.data.status) && ` · ${latest.data.processed_rows.toLocaleString()} / ${latest.data.rows.toLocaleString()} rows`}
-        {latest.data.error && ' · ' + latest.data.error}</span>
-      {latest.data.download_available && <button type="button" onClick={() => void perform(() => downloadReportFile(latest.data!.id, latest.data!.format))}>Download report</button>}
+    {latest && <div className="list-toolbar" role="status">
+      <span>{latest.title} · {latest.format.toUpperCase()} · {latest.status}
+        {latest.rows != null && isExportActive(latest.status) && ` · ${latest.processed_rows.toLocaleString()} / ${latest.rows.toLocaleString()} rows`}
+        {latest.error && ' · ' + latest.error}</span>
+      {latest.download_available && !exporting && <button type="button" disabled={busy}
+        onClick={() => void perform(() => downloadReportFile(latest.id, latest.format))}>Download report</button>}
     </div>}
     {(error || templates.error || exports.error) && <div className="alert error" role="alert">{error || templates.error?.message || exports.error?.message}</div>}
     {message && <p className="report-preview-message" role="status">{message}</p>}
@@ -149,11 +145,12 @@ export function ReportWorkspace({ configuration, ready, onLoad, jobId }: {
               {item.assets !== null && ` · ${item.assets.toLocaleString()} assets`}
               {item.size_bytes !== null && ` · ${item.size_bytes.toLocaleString()} bytes`}
               {item.duration_ms !== null && ` · ${(item.duration_ms / 1000).toFixed(2)} s`}
-              {active(item.status) && item.rows != null && ` · ${item.processed_rows.toLocaleString()} prepared`}</small>
+              {isExportActive(item.status) && item.rows != null && ` · ${item.processed_rows.toLocaleString()} prepared`}</small>
             {item.error && <small className="cell-meta">{item.error}</small>}
           </div>
           <div className="actions">
-            {item.download_available && <button disabled={busy} type="button" onClick={() => void perform(() => downloadReportFile(item.id, item.format))}>Download</button>}
+            {item.download_available && <button disabled={busy || (exporting && latest?.id === item.id)}
+              type="button" onClick={() => void perform(() => downloadReportFile(item.id, item.format))}>Download</button>}
             {item.download_available && <button disabled={busy} type="button" onClick={() => {
               if (!window.confirm('Delete the generated file? The export history entry will remain.')) return;
               void perform(async () => {
@@ -161,7 +158,7 @@ export function ReportWorkspace({ configuration, ready, onLoad, jobId }: {
                 await client.invalidateQueries({ queryKey: reportExportsKey });
               });
             }}>Delete file</button>}
-            {active(item.status) ? <button disabled={busy} type="button" onClick={() => void perform(async () => {
+            {isExportActive(item.status) ? <button disabled={busy} type="button" onClick={() => void perform(async () => {
               await api(REPORT_API + '/exports/' + item.id + '/cancel', { method: 'POST' });
               await client.invalidateQueries({ queryKey: reportExportsKey });
             })}>Cancel</button> : <button disabled={busy} type="button" onClick={() => void perform(async () => {

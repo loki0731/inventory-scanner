@@ -15,7 +15,7 @@ from app.core.passwords import hash_password, verify_password
 from app.core.permissions import PERMISSIONS
 from app.db.database import get_session
 from app.db.models import AccessRole, AccountSession, AdministratorSetup, AuthLimit, UserAccount, utcnow
-from app.services.audit import audit, changed
+from app.services.audit import UNKNOWN_ACTOR, audit, changed
 
 auth_router = APIRouter(prefix="/api/v1/auth")
 access_router = APIRouter(prefix="/api/v1/access", dependencies=[Depends(require_permission("access:manage"))])
@@ -116,7 +116,7 @@ async def register(data: Registration, request: Request, db: DB):
         .on_conflict_do_nothing(index_elements=[UserAccount.username]).returning(UserAccount.id)
     )
     if user_id is not None:
-        await audit(db, "user.registered", "user", user_id)
+        await audit(db, "user.registered", "user", user_id, actor_id=user_id, actor_name=username)
     await db.commit()
     return {"message": "Registration submitted. An administrator must approve your account before you can sign in."}
 
@@ -127,7 +127,7 @@ async def login(data: LoginData, request: Request, response: Response, db: DB):
     try:
         await rate_limit(db, {f"login:account:{username}": 10, f"login:ip:{client_address(request)}": 120})
     except HTTPException as error:
-        await audit(db, "user.sign_in_failed", "authentication", outcome="failure", actor_type="user",
+        await audit(db, "user.sign_in_failed", "authentication", outcome="failure", actor_type=UNKNOWN_ACTOR,
                     details={"http_status": error.status_code})
         await db.commit()
         raise
@@ -135,20 +135,22 @@ async def login(data: LoginData, request: Request, response: Response, db: DB):
     verified_hash = user.password_hash if user else None
     valid = await run_in_threadpool(verify_password, data.password.get_secret_value(), verified_hash)
     if not valid or user is None:
-        await audit(db, "user.sign_in_failed", "authentication", outcome="failure", actor_type="user")
+        await audit(db, "user.sign_in_failed", "authentication", outcome="failure", actor_type=UNKNOWN_ACTOR)
         await db.commit()
         raise HTTPException(401, "Invalid username or password")
     user = await db.get(UserAccount, user.id, with_for_update=True, populate_existing=True)
     if user is None or user.password_hash != verified_hash:
-        await audit(db, "user.sign_in_failed", "authentication", outcome="failure", actor_type="user")
+        await audit(db, "user.sign_in_failed", "authentication", outcome="failure", actor_type=UNKNOWN_ACTOR)
         await db.commit()
         raise HTTPException(401, "Invalid username or password")
     if user.approved_at is None:
-        await audit(db, "user.sign_in_failed", "user", user.id, outcome="failure", actor_id=user.id)
+        await audit(db, "user.sign_in_failed", "user", user.id, outcome="failure",
+                    actor_id=user.id, actor_name=user.username)
         await db.commit()
         raise HTTPException(403, "Account is waiting for administrator approval")
     if not user.enabled or user.role_id is None:
-        await audit(db, "user.sign_in_failed", "user", user.id, outcome="failure", actor_id=user.id)
+        await audit(db, "user.sign_in_failed", "user", user.id, outcome="failure",
+                    actor_id=user.id, actor_name=user.username)
         await db.commit()
         raise HTTPException(403, "Account access is disabled")
     await audit(db, "user.signed_in", "user", user.id, actor_id=user.id, actor_name=user.username)
@@ -213,7 +215,8 @@ async def set_up_administrator(data: SetupPassword, request: Request, response: 
     await db.execute(delete(AccountSession).where(AccountSession.user_id == user_id))
 
     await db.execute(update(UserAccount).where(UserAccount.id == user_id).values(role_id=role.id))
-    await audit(db, "administrator.setup_completed", "user", user_id)
+    await audit(db, "administrator.setup_completed", "user", user_id,
+                actor_id=user_id, actor_name=INITIAL_ADMIN_USERNAME)
     await start_session(request, response, db, user_id)
 
 

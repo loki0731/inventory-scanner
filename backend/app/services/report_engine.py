@@ -7,7 +7,7 @@ from sqlalchemy import (BigInteger, Date, Numeric, Text, and_, case, cast, disti
                         func, literal, not_, or_, select, true, tuple_, union_all)
 from sqlalchemy.dialects.postgresql import ARRAY, INET, JSONB, array
 
-from app.services.audit_query import AuditQuery, audit_columns, audit_conditions, audit_order, event_code
+from app.services.audit_query import AuditQuery, actor_type, audit_columns, audit_conditions, audit_order, event_code
 from app.db.models import Asset, InventorySnapshot, Scan
 from app.db.software_registry import groups
 from app.services.report_fields import FIELDS, OPERATORS, Condition, FilterGroup, SoftwareRelation, filter_domains
@@ -307,7 +307,7 @@ def audit_dataset(config):
     audit = audit_columns()
     selection = config.audit_query or AuditQuery()
     rows = select(*(column for column in audit if column.key not in {"details", "event_code", "actor_type"}),
-                  event_code(audit).label("event_code"), func.coalesce(audit.actor_type, "system").label("actor_type")
+                  event_code(audit).label("event_code"), actor_type(audit).label("actor_type")
                   ).where(*audit_conditions(audit, selection)).subquery()
     fields = rows.c
     display = [fields[FIELDS[column.field].key] for column in config.columns]

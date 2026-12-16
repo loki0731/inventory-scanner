@@ -4,20 +4,22 @@ import logging
 from datetime import timedelta
 from io import BytesIO
 
+from alembic import command
+from alembic.config import Config
 from docx import Document
 from openpyxl import load_workbook
 from sqlalchemy import select
 
 from app.core.config import settings
 from app.core.logging import JsonFormatter, bind_context, sanitize
-from app.db.models import AuditEvent, Scan, utcnow
+from app.db.models import AuditEvent, Scan, UserAccount, utcnow
 from app.services import scan_queue as queue
 from app.services.audit import audit
 from app.services.log_retention import prune_logs
 from app.services.scan_diagnostics import stage_event
 from test_inventory_export import client, requires_postgres
 from test_report_builder import report_account
-from test_scan_queue_postgres import add_asset, postgres
+from test_scan_queue_postgres import BACKEND, add_asset, postgres
 
 
 def test_exception_frames_and_secret_fields_are_safe():
@@ -89,6 +91,44 @@ async def test_audit_search_pagination_permissions_and_reports(client, postgres)
 
 
 @requires_postgres
+async def test_audit_identifies_session_users_and_restores_known_historical_actors(client, postgres):
+    sessions = postgres[0]
+    operator = await report_account(sessions, "operator", ["access:manage"])
+
+    def restore_actors(connection):
+        config = Config(str(BACKEND / "alembic.ini"))
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0019_logging_context")
+        command.upgrade(config, "head")
+
+    async with sessions.begin() as db:
+        user = await db.scalar(select(UserAccount).where(UserAccount.username == "operator"))
+        db.add_all([
+            AuditEvent(action="user.signed_in", resource_type="user", resource_id=str(user.id)),
+            AuditEvent(action="user.approved", resource_type="user", resource_id=str(user.id),
+                       details={"actor": "previous-admin"}),
+            AuditEvent(action="asset.deleted", resource_type="asset", resource_id="1"),
+        ])
+        await db.flush()
+        connection = await db.connection()
+        await connection.run_sync(restore_actors)
+
+    async with operator:
+        response = await operator.post("/api/v1/access/roles", json={"name": "New role", "permissions": []})
+        assert response.status_code == 201, response.text
+
+    result = await client.get("/api/v1/audit/events", params={"actor": "operator", "actor_type": "user"})
+    assert result.status_code == 200, result.text
+    assert [(row["action"], row["actor_name"], row["actor_id"]) for row in result.json()["items"]] == [
+        ("role.created", "operator", user.id), ("user.signed_in", "operator", user.id),
+    ]
+    result = await client.get("/api/v1/audit/events", params={"actor": "previous-admin"})
+    assert [(row["action"], row["actor_type"]) for row in result.json()["items"]] == [("user.approved", "user")]
+    result = await client.get("/api/v1/audit/events", params={"actor_type": "unknown"})
+    assert [(row["action"], row["actor_name"]) for row in result.json()["items"]] == [("asset.deleted", None)]
+
+
+@requires_postgres
 async def test_scan_diagnostics_correlation_and_retention(client, postgres, monkeypatch):
     correlation = "e" * 32
     asset_id = await add_asset(postgres[0])
@@ -144,6 +184,7 @@ async def test_failed_authentication_and_health_request_records(client, postgres
         event = await db.scalar(select(AuditEvent).where(AuditEvent.action == "user.sign_in_failed"))
         assert event.request_id == response.headers["x-request-id"]
         assert event.outcome == "failure"
+        assert event.actor_type == "unknown" and event.actor_name is None
     assert "discard-me-2026" not in repr(record)
 
 

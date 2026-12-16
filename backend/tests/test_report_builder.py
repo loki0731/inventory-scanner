@@ -273,6 +273,10 @@ def test_document_options_preserve_typed_cells_and_wide_word_table():
     assert sheet["A2"].alignment.wrap_text and sheet.auto_filter.ref == "A1:X2"
     doc = Document(BytesIO(render_report(report, "docx")))
     assert doc.sections[0].page_width < doc.sections[0].page_height
+    assert doc.sections[0].different_first_page_header_footer
+    assert 'behindDoc="1"' in doc.sections[0].first_page_header.paragraphs[0]._p.xml
+    assert len(doc.inline_shapes) == 1
+    assert doc.paragraphs[2].text == "Отчёт"
     assert "PAGE" in doc.sections[0].footer.paragraphs[0]._p.xml
     assert "tblHeader" in doc.tables[0].rows[0]._tr.xml
     assert len(doc.tables) > 1

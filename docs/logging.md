@@ -38,7 +38,7 @@ A request starts with its `request_id` as its default `correlation_id`. A task r
 
 ## Audit Log
 
-Open **Audit Log** to filter by period, actor, actor type, action, event code, resource type or ID, outcome, request ID, correlation ID, source IP or text. Sorting and pagination are server-side. **Open in Report Builder** carries the filters to the Audit Log source. You can choose columns and queue a full XLSX, DOCX or PDF export there. Audit reports use the same filter logic as the journal. Each report uses current data at the time the worker starts the query.
+Search by text in **Audit Log**, or expand **Filters** to narrow results by period, actor, action, event code, resource, outcome, request ID, correlation ID or source IP. Sorting and pagination are server-side. Select the **Audit Log** data source in **Report Builder** to choose columns and queue an XLSX, DOCX or PDF export. Audit reports use the same filter logic as the journal. Each report uses current data at the time the worker starts the query.
 
 The original `GET /api/v1/audit` response remains an array. `GET /api/v1/audit/events` provides the paginated view. Audit entries are appended in the transaction for the associated change. The API offers no event edit or individual delete operation. The source IP is the validated address supplied to the ASGI request by the server, never a value read directly from an arbitrary forwarding header by the audit subsystem. Proxy trust follows the deployment's server configuration.
 
@@ -77,6 +77,8 @@ Reasons include `HOST_UNREACHABLE`, `CONNECTION_REFUSED`, `CONNECTION_TIMEOUT`, 
 ## Retention and upgrade
 
 Revision `0019_logging_context` adds audit actor and request context, indexes, durable scan and report correlation, and scan stage records. It preserves existing events, reports and scan history.
+
+Revision `0020_audit_actors` restores known actors from older audit records. Events with no recorded identity show **Unknown**.
 
 | Setting | Default | Effect |
 | --- | --- | --- |

@@ -257,7 +257,7 @@ class Options(Config):
     wrap: bool = True
     include_row_numbers: bool = False
     repeat_table_header: bool = True
-    cover_page: bool = False
+    cover_page: bool = True
     include_summary: bool = True
     include_filters: bool = True
     include_date: bool = True

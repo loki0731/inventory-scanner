@@ -11,6 +11,8 @@ from xml.sax.saxutils import escape
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.services.report_cover import COVER_LOGO, COVER_TITLE_COLOR, add_word_cover, cover_background, cover_title, logo_width
+
 ReportFormat = Literal["xlsx", "docx", "pdf"]
 ReportColumn = Literal[
     "asset_hostname", "asset_ip", "asset_segment", "name", "version", "vendor", "architecture", "group", "sources", "observations",
@@ -296,6 +298,7 @@ def _write_word(output: BytesIO, report: SoftwareReport) -> None:
     from docx.enum.section import WD_ORIENT
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
     from docx.shared import Mm, Pt
 
     doc = Document()
@@ -310,16 +313,19 @@ def _write_word(output: BytesIO, report: SoftwareReport) -> None:
     section.page_width, section.page_height = Mm(width), Mm(height)
     section.left_margin = section.right_margin = Mm(12)
     if report.style.page_numbers:
-        footer = section.footer.paragraphs[0]
-        footer.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-        footer.add_run("Page ")
-        page_field = OxmlElement("w:fldSimple")
-        from docx.oxml.ns import qn
-        page_field.set(qn("w:instr"), "PAGE")
-        footer._p.append(page_field)
-    doc.add_heading(_text(report.title), level=1)
+        footers = (section.footer, section.first_page_footer) if report.style.cover else (section.footer,)
+        for footer in footers:
+            paragraph = footer.paragraphs[0]
+            paragraph.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            paragraph.add_run("Page ")
+            page_field = OxmlElement("w:fldSimple")
+            page_field.set(qn("w:instr"), "PAGE")
+            paragraph._p.append(page_field)
     if report.style.cover:
+        add_word_cover(doc, section, _text(report.title))
         doc.add_page_break()
+    else:
+        doc.add_heading(_text(report.title), level=1)
     available = section.page_width - section.left_margin - section.right_margin
     for table_report, continued in _print_tables(report, available / 12700):
         if continued:
@@ -379,7 +385,8 @@ def _write_pdf(output: BytesIO, report: SoftwareReport) -> None:
     from reportlab.pdfbase.pdfmetrics import stringWidth
     from reportlab.lib.pagesizes import A3, A4, letter, landscape
     from reportlab.lib.styles import ParagraphStyle
-    from reportlab.platypus import LongTable, PageBreak, Paragraph, SimpleDocTemplate, Spacer, TableStyle
+    from reportlab.lib.utils import ImageReader
+    from reportlab.platypus import Image, LongTable, PageBreak, Paragraph, SimpleDocTemplate, Spacer, TableStyle
 
     _load_pdf_fonts()
     paper = {"A3": A3, "A4": A4, "Letter": letter}[_paper(report)]
@@ -404,9 +411,19 @@ def _write_pdf(output: BytesIO, report: SoftwareReport) -> None:
         single_line = ParagraphStyle("Single line", parent=style, fontSize=font_size, splitLongWords=False)
         return paragraph(value, single_line)
 
-    entries = [paragraph(report.title, heading), Spacer(1, 10)]
     if report.style.cover:
-        entries.append(PageBreak())
+        width, height = page.pagesize
+        logo = Image(str(COVER_LOGO))
+        aspect_ratio = logo.imageHeight / logo.imageWidth
+        logo.drawWidth = logo_width(width)
+        logo.drawHeight = logo.drawWidth * aspect_ratio
+        title, title_size = cover_title(_text(report.title))
+        cover_heading = ParagraphStyle("CoverHeading", parent=heading, alignment=1, fontSize=title_size, leading=title_size + 7,
+                                       textColor=colors.HexColor("#" + COVER_TITLE_COLOR))
+        entries = [Spacer(1, height * 0.18 - page.topMargin), logo, Spacer(1, 20),
+                   paragraph(title, cover_heading), PageBreak()]
+    else:
+        entries = [paragraph(report.title, heading), Spacer(1, 10)]
     usable = page.width - 12
     for table_report, continued in _print_tables(report, usable):
         if continued:
@@ -449,4 +466,9 @@ def _write_pdf(output: BytesIO, report: SoftwareReport) -> None:
             canvas.setFont("KageRegular", 8)
             canvas.drawRightString(document.pagesize[0] - 24, 12, f"Page {document.page}")
 
-    page.build(entries, onFirstPage=footer, onLaterPages=footer)
+    def cover(canvas, document):
+        width, height = document.pagesize
+        canvas.drawImage(ImageReader(BytesIO(cover_background())), 0, 0, width=width, height=height)
+        footer(canvas, document)
+
+    page.build(entries, onFirstPage=cover if report.style.cover else footer, onLaterPages=footer)
