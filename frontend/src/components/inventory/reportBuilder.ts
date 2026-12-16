@@ -25,6 +25,7 @@ export type DocumentOptions = {
 export type ReportConfig = {
   schema_version: 1; title: string; filename?: string; data_source: string; scope: Scope; filters: Group;
   columns: Column[]; layout: string; sorting: Sort[]; group_by?: string; format: SoftwareReportFormat;
+  audit_query?: Record<string, string> | null;
   options: DocumentOptions; software_mode: string; include_removed: boolean; matrix_products: string[]; matrix_value: string;
 };
 export type Preview = { columns: string[]; rows: (string | number | boolean | null)[][];
@@ -42,7 +43,7 @@ export const operators: Record<string, string> = {
 };
 export const categories: Record<string, string> = {
   asset: 'Assets', software: 'Software', hardware: 'Hardware', network: 'Network',
-  change: 'Changes', group: 'Software groups', count: 'Counts',
+  audit: 'Audit events', change: 'Changes', group: 'Software groups', count: 'Counts',
 };
 export const emptyGroup = (): Group => ({ kind: 'group', operator: 'AND', conditions: [] });
 export const lines = (value: string) => value.split('\n').map((entry) => entry.trim()).filter(Boolean);

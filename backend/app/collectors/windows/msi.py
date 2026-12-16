@@ -86,7 +86,7 @@ else { Write-Output '[]' }
         try:
             raw = await connection.run(self._PS)
         except Exception as exc:
-            logger.warning("msi collector failed: %s", exc)
+            logger.warning("msi collector failed", exc_info=True, extra={"event_code": "COLLECTOR_FAILED"})
             raise
 
         raw = raw.strip()
@@ -96,7 +96,7 @@ else { Write-Output '[]' }
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
-            logger.warning("msi: bad JSON (%s)", exc)
+            logger.warning("msi: bad JSON", exc_info=True, extra={"event_code": "COLLECTOR_FAILED"})
             raise
 
         if isinstance(data, dict):

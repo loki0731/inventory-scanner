@@ -68,7 +68,7 @@ class WindowsUpdateCollector(Collector):
                 return CollectionStatus.SUCCESS if inventory.updates else CollectionStatus.PARTIAL
 
             except Exception as exc:
-                logger.warning("Windows update collector [%s] failed: %s", source, exc)
+                logger.warning("Windows update collector failed", exc_info=True, extra={"event_code": "COLLECTOR_FAILED"})
 
         # Обновления — опциональные данные.
         # Не проваливаем скан если нет прав на их чтение.

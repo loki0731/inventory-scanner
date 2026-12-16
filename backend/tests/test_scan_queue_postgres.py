@@ -400,7 +400,7 @@ async def test_bulk_scan_reuses_targets_and_searches_project_labels(postgres, mo
         assert [(item.target_ip, item.status) for item in listing.items] == [
             ("192.0.2.2", "TIMEOUT"), ("192.0.2.1", "PARTIAL_SUCCESS"),
         ]
-        assert listing.items[0].error == "WinRM connection timed out"
+        assert listing.items[0].error == "COMMAND_TIMEOUT"
 
 
 async def test_scheduled_scan_enqueues_once_and_saves_identity(postgres, monkeypatch):
@@ -508,8 +508,8 @@ async def test_named_scan_task_edit_rerun_and_report(postgres, monkeypatch, all_
         assert report.status_code == 200
         assert 'attachment;' in report.headers["content-disposition"]
         assert "services: 1" in report.text
-        assert "WinRM connection timed out" in report.text
-        assert "Asset platform is linux; scan platform is windows" in report.text
+        assert "COMMAND_TIMEOUT" in report.text
+        assert "TARGET_PLATFORM_MISMATCH" in report.text
         assert "private-user" not in report.text and "private-value" not in report.text
         collected = await client.get("/api/v1/scans", params={"status_group": "collected", "limit": 1})
         assert collected.json()["total"] == 4
@@ -517,7 +517,7 @@ async def test_named_scan_task_edit_rerun_and_report(postgres, monkeypatch, all_
         individual_log = await client.get("/api/v1/scans/log.txt")
         assert individual_log.status_code == 200
         assert "individual-scans.txt" in individual_log.headers["content-disposition"]
-        assert "WinRM connection timed out" in individual_log.text
+        assert "COMMAND_TIMEOUT" in individual_log.text
         assert (await client.get(task_path + "/runs")).json()["total"] == 2
 
         combined = await client.get(task_path + "/log.txt")
@@ -701,7 +701,7 @@ async def test_multiple_credentials_collect_once_per_host_and_merge(postgres, mo
                     for obs in source["observations"]} == set(ids[:2])
         log = (await client.get(path + "/log.txt")).text
         assert f"Credential #{ids[2]}: auth failed" in log
-        assert "Access denied" in log
+        assert "auth failed" in log
         assert (await client.delete(f"/api/v1/credentials/{ids[1]}")).status_code == 204
         assert (await client.get(path)).json()["credential_ids"] == [ids[0], ids[2]]
 
@@ -986,6 +986,7 @@ async def test_segments_and_address_history_preserve_asset_identity(postgres, mo
 async def test_remote_worker_claim_and_repeat_result(postgres, monkeypatch):
     from pydantic import SecretStr
     from app.api import workers
+    from app.core.logging import bind_context
 
     sessions, locks, _ = postgres
     monkeypatch.setattr(workers, "SessionLocal", sessions)
@@ -995,7 +996,8 @@ async def test_remote_worker_claim_and_repeat_result(postgres, monkeypatch):
     async with sessions.begin() as db:
         asset = await db.get(Asset, asset_id)
         asset.segment = "plant"
-        scan_id = await queue.enqueue_scan(db, asset_id)
+        with bind_context(correlation_id="a" * 32):
+            scan_id = await queue.enqueue_scan(db, asset_id)
     async with locks.begin() as connection:
         assert await queue.claim_scan(connection) is None
     async with AsyncClient(transport=ASGITransport(app=app), base_url="https://test",
@@ -1005,14 +1007,20 @@ async def test_remote_worker_claim_and_repeat_result(postgres, monkeypatch):
         claimed = await client.post(base + "/claim", json={"worker_id": "collector-1"})
         assert claimed.status_code == 200, claimed.text
         job = claimed.json()
-        assert job["scan_id"] == scan_id
+        assert job["scan_id"] == scan_id and job["correlation_id"] == "a" * 32 and job["attempt"] == 1
         body = {"status": "PARTIAL_SUCCESS", "payload": {"asset": {"hostname": "WIN01"}, "software": [], "coverage": {}}}
+        body["stage_events"] = [{"stage": "software_collection", "status": "PARTIAL", "duration_ms": 19,
+                                 "correlation_id": "forged-event", "stdout": "must-not-be-persisted"}]
         for _ in range(2):
             completed = await client.post(base + f"/{scan_id}/result", headers={"Worker-Claim": job["claim"]}, json=body)
             assert completed.status_code == 200, completed.text
             assert completed.json()["status"] == "PARTIAL_SUCCESS"
     async with sessions() as db:
         assert await db.scalar(select(func.count()).select_from(InventorySnapshot).where(InventorySnapshot.scan_id == scan_id)) == 1
+        persisted = await db.get(Scan, scan_id)
+        stage = next(item for item in persisted.stage_events if item["stage"] == "software_collection")
+        assert stage["correlation_id"] == "a" * 32 and stage["reason_code"] == "PARTIAL_COLLECTION"
+        assert "must-not-be-persisted" not in repr(persisted.stage_events)
     from datetime import timedelta
     from app.db.models import utcnow
     async with sessions.begin() as db:

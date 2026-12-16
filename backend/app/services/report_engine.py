@@ -7,6 +7,7 @@ from sqlalchemy import (BigInteger, Date, Numeric, Text, and_, case, cast, disti
                         func, literal, not_, or_, select, true, tuple_, union_all)
 from sqlalchemy.dialects.postgresql import ARRAY, INET, JSONB, array
 
+from app.services.audit_query import AuditQuery, audit_columns, audit_conditions, audit_order, event_code
 from app.db.models import Asset, InventorySnapshot, Scan
 from app.db.software_registry import groups
 from app.services.report_fields import FIELDS, OPERATORS, Condition, FilterGroup, SoftwareRelation, filter_domains
@@ -302,7 +303,33 @@ class Dataset:
     group_key: str | None
 
 
+def audit_dataset(config):
+    audit = audit_columns()
+    selection = config.audit_query or AuditQuery()
+    rows = select(*(column for column in audit if column.key not in {"details", "event_code", "actor_type"}),
+                  event_code(audit).label("event_code"), func.coalesce(audit.actor_type, "system").label("actor_type")
+                  ).where(*audit_conditions(audit, selection)).subquery()
+    fields = rows.c
+    display = [fields[FIELDS[column.field].key] for column in config.columns]
+    headers = [column.label or FIELDS[column.field].label for column in config.columns]
+    keys = [(sort.field, sort.direction) for sort in config.sorting if sort.field != config.group_by]
+    if config.group_by:
+        keys.insert(0, (config.group_by, "asc"))
+        display.append(fields[FIELDS[config.group_by].key].label("_group"))
+    ordered = []
+    for field, direction in keys:
+        definition = FIELDS[field]
+        column = fields[definition.key]
+        expression = clean_ip(column) if definition.kind == "ip" else column
+        ordered.append((expression.asc() if direction == "asc" else expression.desc()).nulls_last())
+    statement = select(*display).where(filter_expression(config.filters, {"audit": fields}, None, {"audit"}))
+    return Dataset(statement.order_by(*ordered, *audit_order(fields, selection)), headers, display, None,
+                   "_group" if config.group_by else None)
+
+
 async def build_dataset(db, config):
+    if config.data_source == "audit_log":
+        return audit_dataset(config)
     uses_groups = config.data_source == "software_groups" or "software.group" in {
         *(column.field for column in config.columns), *filter_fields(config.filters),
     }
@@ -515,6 +542,9 @@ async def matrix(db, assets, rows, observed, config, selected_assets):
 
 
 async def dataset_stats(db, dataset):
+    if dataset.stats is None:
+        total = await db.scalar(select(func.count()).select_from(dataset.query.order_by(None).subquery()))
+        return {"rows": total, "assets": 0, "installations": 0, "products": 0, "vendors": 0}
     c = dataset.stats.c
     stats = [func.count(distinct(c.asset_id)).label("assets")]
     for name in ("installation_id", "product_id", "vendor"):

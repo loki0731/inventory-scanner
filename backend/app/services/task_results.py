@@ -25,7 +25,11 @@ async def save_task_target(
         "software_count": scan.software_count,
         "collectors_ok": scan.collectors_ok,
         "collectors_failed": scan.collectors_failed,
-        "credential_attempts": credential_attempts or [],
+        "credential_attempts": scan.diagnostics or [],
+        "stage_events": scan.stage_events or [],
+        "correlation_id": scan.correlation_id,
+        "attempt": scan.attempt,
+        "asset_id": scan.asset_id,
         "coverage": [
             {"source": source, **detail}
             for source, detail in sorted(coverage.items())

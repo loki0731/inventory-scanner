@@ -7,6 +7,7 @@ from uuid import UUID, uuid5
 import httpx
 from sqlalchemy import select
 
+from app.core.logging import event
 from app.core.config import settings
 from app.db.database import SessionLocal
 from app.db.models import Asset, InventoryFeedState, InventorySnapshot, SnapshotDelivery, utcnow
@@ -53,7 +54,12 @@ async def deliver_snapshot(client: httpx.AsyncClient) -> bool:
         else:
             item.last_error = None
             item.delivered_at = utcnow()
+            event(log, logging.INFO, "CVE_DELIVERY_COMPLETED", "Inventory snapshot delivered",
+                  correlation_id=str(header.export_id), scan_id=snapshot.scan_id, asset_id=asset.id, attempt=item.attempts)
         if item.delivered_at is None:
+            event(log, logging.WARNING, "CVE_DELIVERY_RETRY", "Inventory delivery will be retried",
+                  correlation_id=str(header.export_id), scan_id=snapshot.scan_id, asset_id=asset.id,
+                  attempt=item.attempts, error_code=item.last_error)
             item.next_attempt_at = utcnow() + timedelta(seconds=min(3600, 15 * 2 ** min(item.attempts, 8)))
         return True
 
@@ -67,7 +73,7 @@ async def delivery_worker(stopping: asyncio.Event) -> None:
                 if await deliver_snapshot(client):
                     continue
             except Exception:
-                log.exception("CVE Monitor delivery pass failed")
+                event(log, logging.ERROR, "CVE_DELIVERY_FAILED", "Inventory delivery pass failed", exc_info=True)
             try:
                 await asyncio.wait_for(stopping.wait(), 5)
             except TimeoutError:

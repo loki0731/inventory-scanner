@@ -81,7 +81,7 @@ else { Write-Output '[]' }
         try:
             raw = await connection.run(self._PS_LIST)
         except Exception as exc:
-            logger.warning("winget collector failed: %s", exc)
+            logger.warning("winget collector failed", exc_info=True, extra={"event_code": "COLLECTOR_FAILED"})
             raise
 
         raw = raw.strip()
@@ -146,7 +146,7 @@ else { Write-Output '[]' }
         try:
             raw = await connection.run(self._PS)
         except Exception as exc:
-            logger.warning("chocolatey collector failed: %s", exc)
+            logger.warning("chocolatey collector failed", exc_info=True, extra={"event_code": "COLLECTOR_FAILED"})
             raise
 
         raw = raw.strip()
@@ -213,7 +213,7 @@ else { Write-Output '[]' }
         try:
             raw = await connection.run(self._PS)
         except Exception as exc:
-            logger.warning("scoop collector failed: %s", exc)
+            logger.warning("scoop collector failed", exc_info=True, extra={"event_code": "COLLECTOR_FAILED"})
             raise
 
         raw = raw.strip()

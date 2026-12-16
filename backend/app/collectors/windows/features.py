@@ -74,7 +74,7 @@ try {
         try:
             raw = (await connection.run(self._PS_FEATURES)).strip()
         except Exception as exc:
-            logger.debug("features: %s", exc)
+            logger.debug("features", exc_info=True, extra={"event_code": "COLLECTOR_FAILED"})
             return CollectionStatus.UNAVAILABLE
         if raw == "__UNSUPPORTED__":
             return CollectionStatus.UNSUPPORTED
@@ -118,7 +118,7 @@ try {
         try:
             raw = (await connection.run(self._PS_CAPS)).strip()
         except Exception as exc:
-            logger.debug("capabilities: %s", exc)
+            logger.debug("capabilities", exc_info=True, extra={"event_code": "COLLECTOR_FAILED"})
             return CollectionStatus.UNAVAILABLE
         if raw == "__UNSUPPORTED__":
             return CollectionStatus.UNSUPPORTED
@@ -165,7 +165,7 @@ try {
         try:
             raw = (await connection.run(self._PS_DRIVERS)).strip()
         except Exception as exc:
-            logger.debug("drivers: %s", exc)
+            logger.debug("drivers", exc_info=True, extra={"event_code": "COLLECTOR_FAILED"})
             return CollectionStatus.UNAVAILABLE
         if raw == "__UNSUPPORTED__":
             return CollectionStatus.UNSUPPORTED

@@ -1,5 +1,7 @@
 """Browser download endpoints for inventory files."""
 
+import logging
+from time import monotonic
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -9,6 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.background import BackgroundTask
 
 from app.core.auth import require_permission
+from app.core.logging import event
+from app.services.audit import audit
 from app.db.database import get_session
 from app.db.models import InventorySnapshot, Scan
 from app.services.inventory_export import (
@@ -19,6 +23,7 @@ router = APIRouter(
     prefix="/api/v1/exports/inventory",
     tags=["Inventory files"],
 )
+logger = logging.getLogger(__name__)
 DB = Annotated[AsyncSession, Depends(get_session)]
 
 
@@ -40,10 +45,21 @@ async def preview(selection: ExportSelection, db: DB):
     dependencies=[Depends(require_permission("exports:read"))],
 )
 async def download(selection: ExportSelection, db: DB):
+    started = monotonic()
     try:
         file, size, export_id = await generate_export(db, selection)
     except ExportError as exc:
+        event(logger, logging.WARNING, "INVENTORY_EXPORT_FAILED", "Inventory export failed",
+              http_status=exc.status, duration_ms=round((monotonic() - started) * 1000))
         raise HTTPException(exc.status, str(exc)) from exc
+    try:
+        await audit(db, "inventory.exported", "inventory_export", export_id, details={"format": "json"})
+        await db.commit()
+    except Exception:
+        file.close()
+        raise
+    event(logger, logging.INFO, "INVENTORY_EXPORT_COMPLETED", "Inventory export prepared",
+          export_id=str(export_id), duration_ms=round((monotonic() - started) * 1000))
 
     def chunks():
         try:

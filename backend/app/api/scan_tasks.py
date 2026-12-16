@@ -15,7 +15,9 @@ from app.db.database import get_session
 from app.db.models import Asset, Credential, Scan, ScanTask, ScanTaskRun, ScanTaskTarget, utcnow
 from app.schemas import BulkScanCreate, Label, WeeklySchedule
 from app.domain.task_credentials import task_credential_ids
-from app.services.audit import audit
+from app.services.audit import audit, changed
+from app.core.logging import bind_context, clean_text, operation_id
+from app.services.scan_diagnostics import diagnostic_line, reason_for
 from app.services.catalogue_lock import lock_catalogue
 from app.services.connection_check import check_connection
 
@@ -59,7 +61,8 @@ def task_document(task: ScanTask) -> dict:
 
 def run_document(run: ScanTaskRun, counts: dict[str, int]) -> dict:
     return {"id": run.id, "task_id": run.task_id, "name": run.name, **run.configuration,
-            "credential_ids": task_credential_ids(run.configuration), "created_at": run.created_at, "counts": counts}
+            "credential_ids": task_credential_ids(run.configuration), "created_at": run.created_at,
+            "correlation_id": run.correlation_id, "counts": counts}
 
 
 def validated_targets(text: str) -> list[str]:
@@ -112,9 +115,11 @@ async def start_run(db: AsyncSession, task: ScanTask, selection: TargetSelection
 
     await validate_credentials(db, ids, task.configuration["platform"])
     config = BulkScanCreate.model_validate({**task.configuration, "credential_id": ids[0]})
-    result = await queue_bulk_targets(db, config, selection.reachable, task_credential=True,
-                                      profile=task.configuration.get("profile", "full_inventory"))
-    run = ScanTaskRun(task_id=task.id, name=task.name, configuration=task.configuration)
+    correlation_id = operation_id()
+    with bind_context(correlation_id=correlation_id, task_id=task.id):
+        result = await queue_bulk_targets(db, config, selection.reachable, task_credential=True,
+                                          profile=task.configuration.get("profile", "full_inventory"))
+    run = ScanTaskRun(task_id=task.id, name=task.name, configuration=task.configuration, correlation_id=correlation_id)
     db.add(run)
     await db.flush()
     queued = {item["ip_address"]: item["scan_id"] for item in result["queued"]}
@@ -125,6 +130,9 @@ async def start_run(db: AsyncSession, task: ScanTask, selection: TargetSelection
         for ip in selection.targets
     ])
     counts = {status: count for status, count in (("QUEUED", len(queued)), ("SKIPPED", len(skipped))) if count}
+    with bind_context(correlation_id=correlation_id):
+        await audit(db, "scan_task.started", "scan_task", task.id, resource_name=task.name,
+                    details={"run_id": run.id, "credential_ids": ids, "count": len(queued)})
     return run_document(run, counts)
 
 
@@ -163,6 +171,7 @@ async def create_task(data: TaskConfiguration, db: Annotated[AsyncSession, Depen
     task = ScanTask(name=data.name, configuration=configuration)
     db.add(task)
     await db.flush()
+    await audit(db, "scan_task.created", "scan_task", task.id, resource_name=task.name)
     run = await start_run(db, task, selection)
     document = {**task_document(task), "latest_run": run}
     await db.commit()
@@ -177,7 +186,10 @@ async def edit_task(task_id: int, data: TaskConfiguration, db: Annotated[AsyncSe
     configuration = data.settings()
     await validate_credentials(db, configuration["credential_ids"], data.platform)
     task.name = data.name
+    before = task.configuration
     task.configuration = configuration
+    await audit(db, "scan_task.updated", "scan_task", task.id, resource_name=task.name,
+                details={"changes": changed(before, configuration), "schedule_changed": before.get("schedule") != configuration.get("schedule")})
     document = task_document(task)
     await db.commit()
     return document
@@ -215,8 +227,38 @@ async def rerun_task(task_id: int, db: Annotated[AsyncSession, Depends(get_sessi
     if task.configuration != configuration:
         raise HTTPException(409, "Task settings changed during discovery. Run the task again.")
     run = await start_run(db, task, selection)
+    await audit(db, "scan_task.restarted", "scan_task", task.id, details={"run_id": run["id"]})
     await db.commit()
     return run
+
+
+@router.post("/{task_id}/runs/{run_id}/cancel", status_code=204,
+             dependencies=[Depends(require_permission("scans:manage"))])
+async def cancel_run(task_id: int, run_id: int, db: Annotated[AsyncSession, Depends(get_session)]):
+    run = await db.scalar(select(ScanTaskRun).where(ScanTaskRun.id == run_id, ScanTaskRun.task_id == task_id))
+    if run is None:
+        raise HTTPException(404, "Task run not found")
+    targets = select(ScanTaskTarget.scan_id).where(ScanTaskTarget.run_id == run_id)
+    now = utcnow()
+    cancelled = (await db.execute(update(Scan).where(Scan.id.in_(targets), Scan.status == "QUEUED")
+                                  .values(status="CANCELLED", finished_at=now, cancel_requested_at=now,
+                                          error="TASK_CANCELLED")
+                                  .returning(Scan.id, Scan.asset_id, Scan.profile))).all()
+    active = await db.execute(update(Scan).where(Scan.id.in_(targets), Scan.status == "RUNNING",
+                                                Scan.cancel_requested_at.is_(None))
+                              .values(cancel_requested_at=now))
+    if not cancelled and not active.rowcount:
+        raise HTTPException(409, "Task run is no longer active")
+    if cancelled:
+        await db.execute(update(ScanTaskTarget).where(ScanTaskTarget.scan_id.in_([row.id for row in cancelled]))
+                         .values(status="CANCELLED", error="TASK_CANCELLED", result={"finished_at": now.isoformat()}))
+        assets = [row.asset_id for row in cancelled if row.profile not in {"discovery", "connection_check"}]
+        if assets:
+            await db.execute(update(Asset).where(Asset.id.in_(assets)).values(last_scan_status="CANCELLED"))
+    with bind_context(correlation_id=run.correlation_id or operation_id()):
+        await audit(db, "scan_task.cancelled", "scan_task", task_id,
+                    details={"run_id": run_id, "count": len(cancelled) + active.rowcount})
+    await db.commit()
 
 
 class ConnectionCheckSelection(BaseModel):
@@ -244,6 +286,10 @@ async def task_connection_check(task_id: int, data: ConnectionCheckSelection, db
         check_connection(Asset(ip_address=str(address), platform=platform), credential)
         for address in dict.fromkeys(data.addresses)
     ))
+    await audit(db, "credential.connection_checked", "credential", credential_id,
+                details={"task_id": task_id, "count": len(results)},
+                outcome="success" if any(item.get("hostname") for item in results) else "failure")
+    await db.commit()
     return {"items": results}
 
 
@@ -273,7 +319,9 @@ async def run_details(db: AsyncSession, task_id: int, run_id: int) -> dict:
     for row, status in rows:
         counts[status] = counts.get(status, 0) + 1
         targets.append({"ip_address": row.ip_address, "scan_id": row.scan_id, "status": status,
-                        "error": row.error if status == row.status else "Underlying scan was removed",
+                        "error": (reason_for(status) if status != "SKIPPED" else
+                                  "TARGET_PLATFORM_MISMATCH" if (row.error or "").startswith("Asset platform is ")
+                                  else "TARGET_SKIPPED"),
                         "result": row.result or {}})
     return {**run_document(run, counts), "targets_results": targets}
 
@@ -327,7 +375,7 @@ async def download_task_log(task_id: int, db: Annotated[AsyncSession, Depends(ge
 def render_log(run: dict) -> str:
     def line(value) -> str:
         # Keep each untrusted diagnostic on its own indented report line.
-        return " ".join(str(value).split())
+        return " ".join(clean_text(str(value)).split())
 
     def label(value: str) -> str:
         return value.replace("_", " ").lower()
@@ -361,10 +409,10 @@ def render_log(run: dict) -> str:
             lines.append(f"  Collectors: {result.get('collectors_ok', 0)} successful, {result.get('collectors_failed', 0)} incomplete or failed")
         if target["error"]:
             lines.append(f"  Reason: {line(target['error'])}")
+        for entry in result.get("stage_events", []):
+            lines.append(f"  {line(diagnostic_line(entry))}")
         for attempt in result.get("credential_attempts", []):
-            lines.append(f"  Credential #{attempt['credential_id']}: {label(attempt['status'])}")
-            if attempt.get("error"):
-                lines.append(f"    Reason: {line(attempt['error'])}")
+            lines.append(f"  Credential #{attempt.get('credential_id', '—')}: {label(attempt['status'])}")
         for entry in result.get("coverage", []):
             lines.append(f"  - {line(entry['source'])} ({line(entry['collector'] or 'collector not available')}): {label(entry['status'] or 'unknown')}")
         for entry in result.get("collector_errors", []):

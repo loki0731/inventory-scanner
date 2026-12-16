@@ -23,7 +23,7 @@ from app.api.dashboard import router as dashboard_router
 from app.api.audit import router as audit_router
 from app.api.workers import router as workers_router
 from app.core.config import settings
-from app.core.logging import configure_logging
+from app.core.logging import RequestLoggingMiddleware, configure_logging, event
 from app.db.database import engine, scan_lock_engine
 from app.scheduler.scheduler import start_scheduler, stop_scheduler
 from app.services.cve_delivery import delivery_worker
@@ -62,6 +62,8 @@ app = FastAPI(
     description="Collect asset inventory from Linux over SSH and Windows over WinRM.",
     lifespan=lifespan,
 )
+
+app.add_middleware(RequestLoggingMiddleware)
 
 # Регистрация маршрутов
 routers = [
@@ -105,8 +107,7 @@ async def ready() -> Dict[str, str]:
     try:
         async with engine.connect() as conn:
             await conn.exec_driver_sql("SELECT 1")
-        logger.debug("Database health check passed")
         return {"status": "ready"}
-    except Exception as e:
-        logger.error(f"Database health check failed: {e}", exc_info=True)
+    except Exception:
+        event(logger, logging.ERROR, "DATABASE_OPERATION_FAILED", "Database readiness check failed", exc_info=True)
         raise

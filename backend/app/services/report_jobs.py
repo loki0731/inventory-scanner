@@ -8,6 +8,8 @@ from fastapi import HTTPException
 from sqlalchemy import delete, select, update
 
 from app.core.auth import api_token_enabled
+from app.core.logging import bind_context, event, operation_id
+from app.services.audit import audit
 from app.db.database import SessionLocal, engine
 from app.db.models import AccessRole, UserAccount, utcnow
 from app.db.report_models import ReportArtifact, ReportExport
@@ -33,15 +35,21 @@ async def report_grant(db, job):
     ).where(UserAccount.id == job.owner_id, UserAccount.enabled.is_(True), UserAccount.approved_at.is_not(None)))
     if not permissions:
         return False
-    return all(permission in permissions or permission.replace(":read", ":manage") in permissions
-               for permission in ("inventory:read", "exports:read"))
+    grants = ["inventory:read", "exports:read"]
+    if job.configuration.get("data_source") == "audit_log":
+        grants.append("audit:read")
+    return all(permission in permissions or permission.replace(":read", ":manage") in permissions for permission in grants)
 
 
 async def record_export(db, configuration, principal, *, queued):
     job = ReportExport(configuration=configuration.model_dump(mode="json"), actor=actor_key(principal),
-                       owner_id=principal.user_id, initiator=principal.username, queued=queued,
+                       owner_id=principal.user_id, initiator=principal.username, queued=queued, correlation_id=operation_id(),
                        status="Pending" if queued else "Processing", started_at=None if queued else utcnow())
     db.add(job)
+    await db.flush()
+    await audit(db, "report.requested", "report_export", job.id, actor=principal, details={
+        "format": configuration.format, "data_source": configuration.data_source,
+    })
     await db.commit()
     await db.refresh(job)
     return job
@@ -56,10 +64,16 @@ def public_job(job):
 
 
 async def execute_export(db, job, *, progress_sessions=None):
+    with bind_context(correlation_id=job.correlation_id or operation_id(), export_id=job.id):
+        return await _execute_export(db, job, progress_sessions=progress_sessions)
+
+
+async def _execute_export(db, job, *, progress_sessions=None):
     start = monotonic()
     job_id = job.id
     configuration = ReportConfig.model_validate(job.configuration)
     stats = {}
+    event(logger, logging.INFO, "REPORT_GENERATION_STARTED", "Report generation started")
 
     async def progress(metadata, processed):
         stats.update(metadata)
@@ -76,12 +90,19 @@ async def execute_export(db, job, *, progress_sessions=None):
     except Exception as error:
         await db.rollback()
         if not isinstance(error, HTTPException):
-            logger.exception("Report export %s failed", job_id)
+            event(logger, logging.ERROR, "REPORT_GENERATION_FAILED", "Report generation failed", exc_info=True)
+        else:
+            event(logger, logging.WARNING, "REPORT_GENERATION_FAILED", "Report could not be generated")
         detail = str(error.detail) if isinstance(error, HTTPException) else "Report generation failed or exceeded its time limit."
-        await db.execute(update(ReportExport).where(
+        failed = await db.execute(update(ReportExport).where(
             ReportExport.id == job_id, ReportExport.status == "Processing"
         ).values(status="Failed", error=detail, finished_at=utcnow(),
                  rows=stats.get("rows"), assets=stats.get("assets"), duration_ms=round((monotonic() - start) * 1000)))
+        if failed.rowcount:
+            await audit(db, "report.failed", "report_export", job_id, outcome="failure", details={
+                "format": configuration.format, "data_source": configuration.data_source,
+                "rows": stats.get("rows"), "assets": stats.get("assets"),
+            })
         await db.commit()
         if isinstance(error, HTTPException):
             raise
@@ -97,7 +118,13 @@ async def execute_export(db, job, *, progress_sessions=None):
         raise HTTPException(409, "Export was cancelled")
     if progress_sessions is not None:
         db.add(ReportArtifact(export_id=job_id, content=content))
+    await audit(db, "report.completed", "report_export", job_id, details={
+        "format": configuration.format, "data_source": configuration.data_source,
+        "rows": stats["rows"], "assets": stats["assets"],
+    })
     await db.commit()
+    event(logger, logging.INFO, "REPORT_GENERATION_COMPLETED", "Report generation completed",
+          duration_ms=round((monotonic() - start) * 1000))
     return content
 
 

@@ -15,7 +15,7 @@ from app.core.passwords import hash_password, verify_password
 from app.core.permissions import PERMISSIONS
 from app.db.database import get_session
 from app.db.models import AccessRole, AccountSession, AdministratorSetup, AuthLimit, UserAccount, utcnow
-from app.services.audit import audit
+from app.services.audit import audit, changed
 
 auth_router = APIRouter(prefix="/api/v1/auth")
 access_router = APIRouter(prefix="/api/v1/access", dependencies=[Depends(require_permission("access:manage"))])
@@ -124,20 +124,34 @@ async def register(data: Registration, request: Request, db: DB):
 @auth_router.post("/login", status_code=204)
 async def login(data: LoginData, request: Request, response: Response, db: DB):
     username = data.username.lower()
-    await rate_limit(db, {f"login:account:{username}": 10, f"login:ip:{client_address(request)}": 120})
+    try:
+        await rate_limit(db, {f"login:account:{username}": 10, f"login:ip:{client_address(request)}": 120})
+    except HTTPException as error:
+        await audit(db, "user.sign_in_failed", "authentication", outcome="failure", actor_type="user",
+                    details={"http_status": error.status_code})
+        await db.commit()
+        raise
     user = await db.scalar(select(UserAccount).where(UserAccount.username == username))
     verified_hash = user.password_hash if user else None
     valid = await run_in_threadpool(verify_password, data.password.get_secret_value(), verified_hash)
     if not valid or user is None:
+        await audit(db, "user.sign_in_failed", "authentication", outcome="failure", actor_type="user")
+        await db.commit()
         raise HTTPException(401, "Invalid username or password")
     user = await db.get(UserAccount, user.id, with_for_update=True, populate_existing=True)
     if user is None or user.password_hash != verified_hash:
+        await audit(db, "user.sign_in_failed", "authentication", outcome="failure", actor_type="user")
+        await db.commit()
         raise HTTPException(401, "Invalid username or password")
     if user.approved_at is None:
+        await audit(db, "user.sign_in_failed", "user", user.id, outcome="failure", actor_id=user.id)
+        await db.commit()
         raise HTTPException(403, "Account is waiting for administrator approval")
     if not user.enabled or user.role_id is None:
+        await audit(db, "user.sign_in_failed", "user", user.id, outcome="failure", actor_id=user.id)
+        await db.commit()
         raise HTTPException(403, "Account access is disabled")
-    await audit(db, "user.signed_in", "user", user.id)
+    await audit(db, "user.signed_in", "user", user.id, actor_id=user.id, actor_name=user.username)
     await start_session(request, response, db, user.id)
 
 
@@ -240,7 +254,8 @@ async def logout(request: Request, response: Response, db: DB, principal: CURREN
     token = request.cookies.get(SESSION_COOKIE)
     if token:
         await db.execute(delete(AccountSession).where(AccountSession.token_hash == token_digest(token)))
-        await db.commit()
+    await audit(db, "user.signed_out", "user", principal.user_id)
+    await db.commit()
     response.delete_cookie(SESSION_COOKIE, path="/api/v1", httponly=True, samesite="strict",
                            secure=settings.session_cookie_secure or request.url.scheme == "https")
 
@@ -276,10 +291,11 @@ async def update_role(role_id: int, data: RoleSettings, db: DB, actor: CURRENT):
     role = await db.get(AccessRole, role_id, with_for_update=True)
     if role is None:
         raise HTTPException(404, "Role not found")
+    before = role_view(role)
     role.name = data.name
     role.permissions = data.permissions
     result = role_view(role)
-    await audit(db, "role.updated", "role", role.id, details={"actor": actor.username})
+    await audit(db, "role.updated", "role", role.id, resource_name=role.name, details={"changes": changed(before, result)})
     try:
         await db.commit()
     except IntegrityError as exc:
@@ -342,6 +358,7 @@ async def assign_access(user_id: int, data: UserAccess, db: DB, actor: CURRENT):
     user = await db.get(UserAccount, user_id, with_for_update=True)
     if user is None:
         raise HTTPException(404, "User not found")
+    before = user_view(user)
     user.role_id = data.role_id
     user.enabled = data.enabled
     approved = user.enabled and user.approved_at is None

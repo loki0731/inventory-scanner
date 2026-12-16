@@ -55,9 +55,14 @@ from app.services.software_aggregation import consolidate_software
 from app.normalization.normalizer import normalize, diff_inventory, fingerprint
 from app.services.inventory_projection import software_document
 from app.services.errors import classify_error
+from app.services.audit import audit
+from app.core.logging import event, set_context
+from app.services.scan_diagnostics import stage_event
+
 from app.services.inventory_merge import merge_raw_inventory
 
 logger = logging.getLogger(__name__)
+scan_events: ContextVar[list | None] = ContextVar("scan_events", default=None)
 scan_trace: ContextVar[dict | None] = ContextVar("scan_trace", default=None)
 
 
@@ -111,6 +116,7 @@ class ScanResult:
     collectors_failed: int = 0
     payload: dict | None = None
     credential_attempts: list[dict] = field(default_factory=list)
+    stage_events: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -151,6 +157,18 @@ async def collect_for_target(
     asset: Asset, scan_id: int, started: datetime, profile: str, portable_paths: list[str], ids: list[int],
     credentials: dict[int, tuple[Credential, str]] | None = None,
 ) -> ScanResult:
+    events = []
+    token = scan_events.set(events)
+    set_context(protocol="winrm" if asset.platform == "windows" else "ssh")
+    try:
+        result = await _collect_target(asset, scan_id, started, profile, portable_paths, ids, credentials)
+        result.stage_events = events
+        return result
+    finally:
+        scan_events.reset(token)
+
+
+async def _collect_target(asset, scan_id, started, profile, portable_paths, ids, credentials):
     if profile in {"connection_check", "discovery"}:
         from app.services.connection_check import check_connection
         if credentials is None:
@@ -164,6 +182,11 @@ async def collect_for_target(
                 continue
             attempt = await check_connection(asset, credential, secret=secret)
             attempts.append(attempt)
+            for step in attempt["stages"]:
+                scan_events.get().append(stage_event(
+                    "port_availability" if step["stage"] == "connection" else step["stage"],
+                    step["status"], duration_ms=step["duration_ms"], reason=step.get("reason_code"),
+                ))
             if attempt["hostname"]:
                 return ScanResult("SUCCESS", credential_attempts=attempts)
         errors = [step for attempt in attempts for step in attempt["stages"] if step["status"] not in {"SUCCESS", "SKIPPED"}]
@@ -230,10 +253,22 @@ async def collect_for_target(
             if coverage["status"] in {CollectionStatus.SUCCESS, CollectionStatus.EMPTY}:
                 coverage["status"] = CollectionStatus.PARTIAL
     status = "SUCCESS" if all(item["status"] == "SUCCESS" for item in attempts) else "PARTIAL_SUCCESS"
-    payload = normalize(
-        aggregate, scan_id=scan_id, started_at=started,
-        finished_at=datetime.now(timezone.utc), status=status,
-    )
+    stage_started = monotonic()
+    record_stage("data_normalization")
+    details = scan_events.get()
+    try:
+        payload = normalize(
+            aggregate, scan_id=scan_id, started_at=started,
+            finished_at=datetime.now(timezone.utc), status=status,
+        )
+    except Exception:
+        event(logger, logging.ERROR, "SOFTWARE_NORMALIZATION_FAILED", "Inventory normalization failed", exc_info=True)
+        if details is not None:
+            details.append(stage_event("normalization", "FAILED", started=stage_started, reason="DATA_PARSE_FAILED"))
+        return ScanResult("FAILED", "Inventory normalization failed", ok, failed, credential_attempts=attempts)
+    if details is not None:
+        details.append(stage_event("normalization", "SUCCESS", started=stage_started))
+    event(logger, logging.INFO, "INVENTORY_COLLECTION_COMPLETED", "Inventory collection completed", status=status)
     if profile == "software_inventory":
         payload["profile"] = profile
         payload["complete"] = False
@@ -251,6 +286,8 @@ async def collect_with_credential(
     ok = failed = 0
     stage = "Load scan configuration"
     record_stage(stage)
+    connection_started = monotonic()
+    events = scan_events.get()
 
     try:
         if resolved is not None:
@@ -267,12 +304,16 @@ async def collect_with_credential(
                         "FAILED", "Saved credential could not be decrypted. Check the scanner encryption key or re-enter the credential."
                     ) from exc
                 credential.last_used_at = datetime.now(timezone.utc)
+                await audit(db, "credential.used", "credential", credential_id,
+                            details={"scan_id": scan_id, "asset_id": asset.id})
                 await db.commit()
 
         if asset.platform == "linux":
             stage = f"SSH connection to {asset.ip_address}:{credential.port or 22}"
             record_stage(stage)
             connection = await _connect_ssh(asset, credential, secret)
+            if events is not None:
+                events.append(stage_event("connection", "SUCCESS", started=connection_started))
             stage = "Linux inventory collection"
             ok, failed = await _collect_linux(connection, raw_inventory)
         elif asset.platform == "windows":
@@ -280,6 +321,8 @@ async def collect_with_credential(
             stage = f"WinRM connection to {asset.ip_address}:{connection.port} ({'HTTPS' if connection.https else 'HTTP'})"
             record_stage(stage)
             await connection.connect()
+            if events is not None:
+                events.append(stage_event("connection", "SUCCESS", started=connection_started))
             stage = "Windows inventory collection"
             if getattr(asset, "inventory_profile", "full_inventory") == "software_inventory":
                 ok, failed = await _collect_windows(connection, raw_inventory, software_only=True)
@@ -300,11 +343,23 @@ async def collect_with_credential(
             error = f"{failed} collector(s) failed: {collectors}"
         return CredentialInventory("PARTIAL_SUCCESS" if failed else "SUCCESS", raw_inventory, error, ok, failed)
     except ScanFailure as exc:
-        return CredentialInventory(exc.status, error=exc.message[:4000], collectors_ok=ok, collectors_failed=failed, stage=stage)
+        if events is not None:
+            reason = "UNSUPPORTED_OS" if exc.message.startswith("Unsupported platform") else None
+            events.append(stage_event("system" if reason else "configuration", exc.status, reason=reason))
+        return CredentialInventory(exc.status, error=exc.status, collectors_ok=ok, collectors_failed=failed, stage=stage)
     except Exception as exc:
-        logger.error("Scan %s error: %s", scan_id, exc, exc_info=True)
-        message = str(exc).strip() or type(exc).__name__
-        return CredentialInventory(classify_error(exc), error=f"{stage}: {message}"[:4000],
+        status = classify_error(exc)
+        connecting = stage.startswith(("SSH connection", "WinRM connection"))
+        reason = ("CONNECTION_REFUSED" if isinstance(exc, ConnectionRefusedError) else
+                  "CONNECTION_TIMEOUT" if connecting and status == "TIMEOUT" else None)
+        if events is not None:
+            events.append(stage_event("authentication" if status == "AUTH_FAILED" else
+                                      "connection" if connecting else "system", status,
+                                      started=connection_started, reason=reason))
+        code = ("SSH_CONNECTION_FAILED" if stage.startswith("SSH connection") else
+                "WINRM_AUTH_FAILED" if status == "AUTH_FAILED" and asset.platform == "windows" else "SCAN_COLLECTION_FAILED")
+        event(logger, logging.WARNING, code, "Credentialed inventory phase failed", status=status, exc_info=True)
+        return CredentialInventory(status, error=f"{type(exc).__name__}: {status}",
                                    collectors_ok=ok, collectors_failed=failed, stage=stage)
     finally:
         if connection:
@@ -421,8 +476,7 @@ async def _collect_linux(connection: SSHConnection, raw: RawInventory) -> tuple[
             failed += 1
             raw.collector_errors.append({"collector": "linux.system", "error": status})
     except Exception as exc:
-        message = str(exc).strip() or type(exc).__name__
-        raise ScanFailure(classify_error(exc), f"Linux system collector: {message[:500]}") from exc
+        raise ScanFailure(classify_error(exc), "Linux system collector failed") from exc
 
     collectors = _pick_linux_collectors(raw)
     if not collectors:
@@ -438,7 +492,8 @@ async def _collect_linux(connection: SSHConnection, raw: RawInventory) -> tuple[
                 failed += 1
                 raw.collector_errors.append({"collector": collector.name, "error": status})
         except Exception as exc:
-            logger.warning("Collector %s failed: %s", collector.name, exc)
+            event(logger, logging.WARNING, "COLLECTOR_FAILED", "Collector failed", collector_id=collector.name,
+                  error_code=classify_error(exc), exc_info=True)
             failed += 1
             raw.collector_errors.append({"collector": collector.name, "error": classify_error(exc)})
 
@@ -465,7 +520,8 @@ async def _collect_windows(connection: WinRMConnection, raw: RawInventory, *, so
                 raw.collector_errors.append({"collector": collector.name, "error": status})
             logger.debug("Windows collector OK: %s (%s)", collector.name, description)
         except Exception as exc:
-            logger.warning("Windows collector FAILED: %s (%s): %s", collector.name, description, exc)
+            event(logger, logging.WARNING, "COLLECTOR_FAILED", "Collector failed", collector_id=collector.name,
+                  error_code=classify_error(exc), exc_info=True)
             failed += 1
             raw.collector_errors.append({
                 "collector": collector.name,
@@ -532,7 +588,7 @@ def _create_winrm(asset: Asset, credential: Credential, secret: str) -> WinRMCon
             else f".\\{username}"
         )
 
-    logger.info("WinRM → %s:%s https=%s user=%s", asset.ip_address, port, use_https, username)
+    event(logger, logging.DEBUG, "WINRM_TRANSPORT_CONFIGURED", "WinRM transport configured")
     return WinRMConnection(
         asset.ip_address, port, username, secret,
         https=use_https, verify_tls=verify_tls,
@@ -568,10 +624,17 @@ async def _run_collector(collector, connection, raw: RawInventory) -> Collection
         len(raw.features), len(raw.capabilities), len(raw.drivers),
     )
     started = monotonic()
+    events = scan_events.get()
+    kind = collector.name.rsplit(".", 1)[-1]
+    category = ("system" if kind == "system" else "network" if "network" in kind else
+                "identity" if kind in {"users", "groups"} else "hardware" if "hardware" in kind else "software")
     record_stage(collector.name)
     try:
         reported = await asyncio.wait_for(collector.collect(connection, raw), settings.command_timeout)
     except Exception as exc:
+        if events is not None:
+            reason = classify_error(exc)
+            events.append(stage_event(category, reason, started=started, collector=collector.name))
         status = CollectionStatus.UNAVAILABLE if classify_error(exc) in {
             "AUTH_FAILED", "UNREACHABLE", "TIMEOUT",
         } else CollectionStatus.FAILED
@@ -610,6 +673,8 @@ async def _run_collector(collector, connection, raw: RawInventory) -> Collection
                              else "Collector reported no verified coverage")
         if source == "updates":
             entry["scope"] = "Win32_QuickFixEngineering"
+    if events is not None:
+        events.append(stage_event(category, status, started=started, collector=collector.name))
     return status
 
 

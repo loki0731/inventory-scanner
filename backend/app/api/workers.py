@@ -7,6 +7,8 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import select
 
+from app.core.logging import bind_context
+from app.services.audit import audit
 from app.core.config import settings
 from app.core.security import decrypt_secret
 from app.db.database import SessionLocal, scan_lock_engine
@@ -41,6 +43,7 @@ class WorkerResult(BaseModel):
     collectors_failed: int = Field(default=0, ge=0)
     payload: dict | None = None
     credential_attempts: list[dict] = Field(default_factory=list, max_length=50)
+    stage_events: list[dict] = Field(default_factory=list, max_length=300)
 
 
 async def _owned_scan(db, scan_id: int, segment: str, token: str, *, lock: bool = True):
@@ -65,9 +68,10 @@ async def claim(data: ClaimRequest, segment: Annotated[str, Depends(authorize_wo
         asset = await db.get(Asset, scan.asset_id)
         if asset.segment != segment:
             raise HTTPException(409, "Asset segment changed while claiming the job")
-        configuration = await db.scalar(select(ScanTaskRun.configuration).join(
+        task = (await db.execute(select(ScanTaskRun.configuration, ScanTaskRun.task_id).join(
             ScanTaskTarget, ScanTaskTarget.run_id == ScanTaskRun.id,
-        ).where(ScanTaskTarget.scan_id == scan.id))
+        ).where(ScanTaskTarget.scan_id == scan.id))).one_or_none()
+        configuration = task.configuration if task else None
         ids = task_credential_ids(configuration or {"credential_id": asset.credential_id})
         credentials = []
         for credential_id in ids:
@@ -78,13 +82,17 @@ async def claim(data: ClaimRequest, segment: Annotated[str, Depends(authorize_wo
                 secret = decrypt_secret(credential.encrypted_secret)
             except Exception:
                 continue
+            with bind_context(correlation_id=scan.correlation_id, actor_type="service"):
+                await audit(db, "credential.dispatched", "credential", credential.id,
+                            details={"scan_id": scan.id, "asset_id": asset.id})
             credentials.append({
                 "id": credential.id, "type": credential.type, "username": credential.username,
                 "port": credential.port, "domain": credential.domain, "verify_tls": credential.verify_tls,
                 "use_https": credential.use_https, "secret": secret,
             })
         return {
-            "scan_id": scan.id, "claim": scan.worker_claim, "started_at": scan.started_at,
+            "scan_id": scan.id, "correlation_id": scan.correlation_id, "attempt": scan.attempt,
+            "task_id": task.task_id if task else None, "claim": scan.worker_claim, "started_at": scan.started_at,
             "profile": scan.profile, "asset": {
                 "id": asset.id, "ip_address": asset.ip_address, "hostname": asset.hostname,
                 "platform": asset.platform, "segment": asset.segment,

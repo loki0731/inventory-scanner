@@ -38,16 +38,16 @@ export function TaskDetails({ task, onEdit, onRerun }: {
   const [checking, setChecking] = useState(false);
   const latest = task.latest_run;
   const collected = task.latest_collected_run;
-  const runId = selected ?? collected?.id;
+  const runId = selected ?? latest?.id ?? collected?.id;
   const latestCollectedCount = (collected?.counts.SUCCESS ?? 0) + (collected?.counts.PARTIAL_SUCCESS ?? 0);
 
   useEffect(() => {
     let current = true;
-    api<{ items: ScanTaskRun[]; total: number }>(`/scan-tasks/${task.id}/runs?status_group=collected&limit=${PAGE_SIZE}&offset=${historyOffset}`)
+    api<{ items: ScanTaskRun[]; total: number }>(`/scan-tasks/${task.id}/runs?limit=${PAGE_SIZE}&offset=${historyOffset}`)
       .then(({ items, total }) => { if (current) { setHistory(items); setHistoryTotal(total); } })
       .catch((e) => { if (current) setError(e.message); });
     return () => { current = false; };
-  }, [task.id, collected?.id, historyOffset]);
+  }, [task.id, latest?.id, historyOffset]);
 
   useEffect(() => {
     if (!runId) return;
@@ -101,7 +101,7 @@ export function TaskDetails({ task, onEdit, onRerun }: {
   }
 
   const currentRun = run?.id === runId ? run : undefined;
-  const collectedResults = currentRun?.targets_results.filter((item) => isCollectedScan(item.status)) ?? [];
+  const collectedResults = currentRun?.targets_results ?? [];
   const results = collectedResults.filter((item) => !filter || item.status === filter);
   const statuses = [...new Set(collectedResults.map((item) => item.status))].sort();
   const pageOffset = Math.min(offset, Math.max(0, Math.floor((results.length - 1) / PAGE_SIZE) * PAGE_SIZE));
@@ -128,7 +128,7 @@ export function TaskDetails({ task, onEdit, onRerun }: {
         <dt>Credentials</dt><dd>{task.credential_ids?.length ?? (task.credential_id == null ? 0 : 1)}</dd>
         <dt>Projects</dt><dd>{task.projects.join(', ') || '—'}</dd>
       </dl>
-      {!runId && <Empty text="No collected runs" />}
+      {!runId && <Empty text="No runs" />}
       {runId && <div className="list-toolbar">
         <div className="actions">
           <select aria-label="Run history" value={history.some((item) => item.id === runId) ? runId : ''} onChange={(e) => {
@@ -143,7 +143,16 @@ export function TaskDetails({ task, onEdit, onRerun }: {
             <button disabled={historyOffset + PAGE_SIZE >= historyTotal} onClick={() => setHistoryOffset(historyOffset + PAGE_SIZE)}>Older runs</button>
           </>}
         </div>
-        <button onClick={() => downloadTaskLog(task.id, runId).catch((e) => setError(e.message))}>Download run log</button>
+        <div className="actions">
+          {canManage && currentRun && (currentRun.counts.QUEUED || currentRun.counts.RUNNING) && <button type="button"
+            onClick={async () => {
+              try {
+                await api(`/scan-tasks/${task.id}/runs/${runId}/cancel`, { method: 'POST' });
+                setRun(await api(`/scan-tasks/${task.id}/runs/${runId}`));
+              } catch (reason) { setError((reason as Error).message); }
+            }}>Cancel run</button>}
+          <button onClick={() => downloadTaskLog(task.id, runId).catch((e) => setError(e.message))}>Download run log</button>
+        </div>
       </div>}
       {currentRun && <>
         <dl className="task-configuration">
@@ -179,6 +188,9 @@ export function TaskDetails({ task, onEdit, onRerun }: {
               {results.slice(pageOffset, pageOffset + PAGE_SIZE).map((item) => {
                 const attempts = item.result.credential_attempts?.filter((attempt) =>
                   attempt.stages ? hasSuccessfulConnection(attempt.stages) : isCollectedScan(attempt.status)) ?? [];
+                const stages = item.result.stage_events ?? [];
+                const failedStage = [...stages].reverse().find((step) => step.reason_code && step.stage !== 'task_completion');
+                const completion = stages.at(-1);
                 return (
                   <tr key={item.ip_address}>
                     <td>
@@ -195,9 +207,15 @@ export function TaskDetails({ task, onEdit, onRerun }: {
                       </label> : <code>{item.ip_address}</code>}
                       {item.result.hostname && item.result.hostname !== item.ip_address && <small className="cell-meta">{item.result.hostname}</small>}
                     </td>
-                    <td><span className={statusClass(item.status)}>{formatStatus(item.status)}</span></td>
+                    <td><span className={statusClass(item.status)}>{formatStatus(item.status)}</span>
+                      {(failedStage || item.error) && <small className="cell-meta">
+                        {[failedStage?.stage, failedStage?.reason_code || item.error].filter(Boolean).join(' · ')}
+                      </small>}
+                    </td>
                     <td>{item.result.software_count == null ? '—' : `${item.result.software_count} software items`}</td>
                     <td>{fmt(item.result.finished_at)}
+                      {item.result.started_at && <small className="cell-meta">Started {fmt(item.result.started_at)}</small>}
+                      {completion && <small className="cell-meta">{completion.duration_ms ?? '—'} ms · attempts {item.result.attempt ?? '—'}</small>}
                       {item.result.worker_id && <small className="cell-meta">{item.result.worker_id}</small>}
                       {attempts.length > 0 && <details>
                         <summary>Diagnostics</summary>
@@ -210,7 +228,7 @@ export function TaskDetails({ task, onEdit, onRerun }: {
                   </tr>
                 );
               })}
-              {!results.length && <tr><td colSpan={4}><Empty text="No collected results for this selection" /></td></tr>}
+              {!results.length && <tr><td colSpan={4}><Empty text="No results for this selection" /></td></tr>}
             </tbody>
           </table>
         </div>

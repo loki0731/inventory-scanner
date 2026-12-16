@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -22,6 +22,10 @@ class Settings(BaseSettings):
     segment_scan_limits: dict[str, Annotated[int, Field(ge=1, le=100)]] = Field(default_factory=dict)
     cve_monitor_import_url: str | None = None
     cve_monitor_token: SecretStr | None = None
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    log_format: Literal["json", "text"] = "json"
+    audit_retention_days: int = Field(default=0, ge=0)
+    scan_diagnostics_retention_days: int = Field(default=0, ge=0)
     scan_retention_days: int = Field(default=0, ge=0)
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", env_ignore_empty=True)
 

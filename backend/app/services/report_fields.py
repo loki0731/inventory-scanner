@@ -5,14 +5,16 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.services.software_report import ReportFormat
+from app.services.audit_query import AuditQuery
 
 Source = Literal["assets", "software_installations", "software_catalog", "software_groups",
-                 "hardware", "network_interfaces", "software_changes"]
+                 "hardware", "network_interfaces", "software_changes", "audit_log"]
 Layout = Literal["by_installation", "by_asset", "by_product", "by_version", "by_vendor", "matrix", "detail"]
 Operator = Literal["eq", "ne", "contains", "not_contains", "starts_with", "ends_with", "in",
                    "not_in", "empty", "not_empty", "gt", "gte", "lt", "lte", "between", "in_subnet"]
 
 SOURCES = {
+    "audit_log": ("Audit Log", ("detail",)),
     "assets": ("Assets", ("by_asset",)),
     "software_installations": ("Software Installations", ("by_installation", "by_asset", "by_product", "by_version", "by_vendor", "matrix")),
     "software_catalog": ("Software Catalog", ("by_product", "by_version", "by_vendor")),
@@ -22,6 +24,7 @@ SOURCES = {
     "software_changes": ("Software Changes", ("detail",)),
 }
 DEFAULTS = {
+    "audit_log": ["audit.timestamp", "audit.actor", "audit.event_code", "audit.resource_type", "audit.resource_id", "audit.outcome"],
     "by_installation": ["asset.ip", "asset.hostname", "software.name", "software.version", "asset.last_success"],
     "by_asset": ["asset.ip", "asset.hostname", "asset.os"],
     "by_product": ["software.vendor", "software.name", "count.assets", "count.installations"],
@@ -81,6 +84,17 @@ def register(category, domain, layouts, entries):
             label, category, kind, key, domain, frozenset(allowed), width,
             kind not in {"list", "ip_list"} or (category == "asset" and suffix == "project"),
         )
+
+
+register("audit", "audit", {"audit_log"}, [
+    ("timestamp", "Time (UTC)", "date", "occurred_at"), ("actor", "Actor", "text", "actor_name"),
+    ("actor_type", "Actor type", "text", "actor_type"), ("actor_id", "Actor ID", "number", "actor_id"),
+    ("event_code", "Event code", "text", "event_code"), ("action", "Action", "text", "action"),
+    ("resource_type", "Resource type", "text", "resource_type"), ("resource_id", "Resource ID", "text", "resource_id"),
+    ("resource_name", "Resource name", "text", "resource_name"), ("outcome", "Outcome", "text", "outcome"),
+    ("request_id", "Request ID", "text", "request_id"), ("correlation_id", "Correlation ID", "text", "correlation_id"),
+    ("source_ip", "Source IP", "ip", "source_ip"),
+])
 
 
 register("asset", "asset", ASSET_LAYOUTS, [
@@ -153,6 +167,8 @@ def layout_key(source, layout):
 
 
 def filter_domains(source):
+    if source == "audit_log":
+        return {"audit"}
     shared = {"asset"}
     if source != "software_changes":
         shared.add("software")
@@ -266,6 +282,7 @@ class ReportConfig(Config):
     options: Options = Field(default_factory=Options)
     software_mode: Literal["matching_only", "all_on_matching_assets"] = "matching_only"
     include_removed: bool = False
+    audit_query: AuditQuery | None = None
     matrix_products: list[Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]] = Field(default_factory=list, max_length=24)
     matrix_value: Literal["versions", "installation_status", "yes_no", "count"] = "versions"
 
@@ -292,6 +309,10 @@ class ReportConfig(Config):
 
     @model_validator(mode="after")
     def validate_layout(self):
+        if self.data_source == "audit_log" and self.scope.type != "all_assets":
+            raise ValueError("Audit Log reports use the audit filters")
+        if self.audit_query is not None and self.data_source != "audit_log":
+            raise ValueError("Audit filters require the Audit Log source")
         if self.layout not in SOURCES[self.data_source][1]:
             raise ValueError("Choose a layout available for this data source")
         if self.layout == "matrix" and len(self.matrix_products) != len(set(self.matrix_products)):
@@ -309,6 +330,8 @@ class ReportConfig(Config):
 
 
 def available_column(source, layout, field_id, definition):
+    if source == "audit_log":
+        return definition.category == "audit"
     if layout_key(source, layout) not in definition.layouts:
         return False
     if source == "software_changes" and definition.key in {"path", "status", "is_present", "freshness", "first_seen", "installed_on"} and definition.category == "software":

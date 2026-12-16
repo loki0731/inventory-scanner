@@ -95,14 +95,7 @@ class WinRMConnection(Connection):
 
         self._connected = True
 
-        logger.info(
-            "WinRM connected: host=%s port=%s https=%s auth=%s user=%s",
-            self.host,
-            self.port,
-            self.https,
-            self.auth,
-            self.username,
-        )
+        logger.info("WinRM connection established", extra={"event_code": "WINRM_CONNECTED"})
 
         return self
 
@@ -165,11 +158,7 @@ class WinRMConnection(Connection):
             return await self._call_sync(lambda: self._run_sync(command), self.command_timeout)
 
         except asyncio.TimeoutError:
-            logger.error(
-                "WinRM command timed out: host=%s command=%s",
-                self.host,
-                command[:200],
-            )
+            logger.warning("WinRM command timed out", extra={"event_code": "WINRM_COMMAND_TIMEOUT"})
             raise
 
         except (
@@ -192,11 +181,7 @@ class WinRMConnection(Connection):
                 "WinRM runspace is not initialized"
             )
 
-        logger.debug(
-            "Executing PowerShell on %s: %s",
-            self.host,
-            command[:500],
-        )
+        logger.debug("Executing WinRM command", extra={"event_code": "WINRM_COMMAND_STARTED"})
 
         ps = PowerShell(self.runspace)
 

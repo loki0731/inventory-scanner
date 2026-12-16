@@ -17,7 +17,7 @@ from app.schemas import (
     ProjectCreate,
     ScanCreateOut,
 )
-from app.services.audit import audit
+from app.services.audit import audit, changed
 from app.services.catalogue_lock import lock_catalogue
 from app.services.target_discovery import parse_targets
 from app.services.scan_queue import ActiveScanError, AssetNotFoundError, create_scan, enqueue_scan
@@ -115,6 +115,7 @@ async def create_project(data: ProjectCreate, db: AsyncSession = Depends(get_ses
     if await db.get(Project, data.name) is not None:
         raise HTTPException(409, "A project with this name already exists")
     await register_projects(db, [data.name])
+    await audit(db, "project.created", "project", data.name, resource_name=data.name)
     await db.commit()
     return {"name": data.name}
 
@@ -196,6 +197,8 @@ async def create_asset(
     obj = Asset(**values)
 
     db.add(obj)
+    await db.flush()
+    await audit(db, "asset.created", "asset", obj.id, resource_name=obj.hostname)
 
     obj.inventory_updated_at = utcnow()
     await db.commit()
@@ -212,6 +215,7 @@ async def bulk_scan(data: BulkScanCreate, db: AsyncSession = Depends(get_session
         raise HTTPException(422, str(exc)) from exc
 
     result = await queue_bulk_targets(db, data, targets)
+    await audit(db, "asset.bulk_scan_queued", "asset", details={"count": len(result["queued"])})
     await db.commit()
     return result
 
@@ -367,8 +371,11 @@ async def update_asset(
         obj.last_scheduled_at = None
     if "projects" in values:
         await register_projects(db, values["projects"])
+    before = {key: getattr(obj, key) for key in values}
     for key, value in values.items():
         setattr(obj, key, value)
+    await audit(db, "asset.updated", "asset", asset_id, resource_name=obj.hostname,
+                details={"changes": changed(before, values)})
 
     obj.inventory_updated_at = utcnow()
     await db.commit()
@@ -437,7 +444,9 @@ async def set_enabled(
             detail="Asset not found",
         )
 
+    before = obj.enabled
     obj.enabled = True
+    await audit(db, "asset.enabled", "asset", asset_id, details={"changes": changed({"enabled": before}, {"enabled": True})})
 
     obj.inventory_updated_at = utcnow()
     await db.commit()
@@ -463,7 +472,9 @@ async def set_disabled(
             detail="Asset not found",
         )
 
+    before = obj.enabled
     obj.enabled = False
+    await audit(db, "asset.disabled", "asset", asset_id, details={"changes": changed({"enabled": before}, {"enabled": False})})
 
     obj.inventory_updated_at = utcnow()
     await db.commit()

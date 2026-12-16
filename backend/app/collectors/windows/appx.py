@@ -124,7 +124,7 @@ $packages = @($pkgs | Select-Object Name,@{n="Version";e={[string]$_.Version}},P
         try:
             raw = await connection.run(self._PS)
         except Exception as exc:
-            logger.warning("appx collector failed: %s", exc)
+            logger.warning("appx collector failed", exc_info=True, extra={"event_code": "COLLECTOR_FAILED"})
             raise
 
         raw = raw.strip()
@@ -134,7 +134,7 @@ $packages = @($pkgs | Select-Object Name,@{n="Version";e={[string]$_.Version}},P
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
-            logger.warning("appx: bad JSON (%s)", exc)
+            logger.warning("appx: bad JSON", exc_info=True, extra={"event_code": "COLLECTOR_FAILED"})
             raise
 
         scope = data["scope"]

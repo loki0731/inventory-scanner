@@ -19,7 +19,7 @@ from app.schemas import (
     CredentialUpdate,
 )
 
-from app.services.audit import audit
+from app.services.audit import audit, changed
 from app.services.catalogue_lock import lock_catalogue
 
 logger = logging.getLogger(__name__)
@@ -68,7 +68,6 @@ async def create_credential(
     db: AsyncSession = Depends(get_session),
 ) -> CredentialOut:
     """Create a credential. The secret is encrypted before storage."""
-    logger.info(f"Creating credential: {data.name} (type={data.type})")
     
     if data.project is not None:
         await lock_catalogue(db)
@@ -78,9 +77,11 @@ async def create_credential(
     db.add(obj)
     
     try:
+        await db.flush()
+        await audit(db, "credential.created", "credential", obj.id, resource_name=obj.name)
         await db.commit()
-    except Exception as e:
-        logger.error(f"Failed to create credential {data.name}: {e}")
+    except Exception:
+        logger.exception("Credential create failed", extra={"event_code": "DATABASE_OPERATION_FAILED"})
         await db.rollback()
         raise HTTPException(
             status_code=409,
@@ -88,7 +89,6 @@ async def create_credential(
         )
     
     await db.refresh(obj)
-    logger.info(f"Credential {data.name} created successfully")
     return obj
 
 
@@ -110,21 +110,24 @@ async def update_credential(
         logger.warning(f"Credential {credential_id} not found")
         raise HTTPException(status_code=404, detail="Credential not found")
     
+    before = {key: getattr(obj, key) for key in ("name", "type", "port", "verify_tls", "use_https")}
     values = data.model_dump(exclude_unset=True)
     
     # Если обновляется пароль/ключ, шифруем его
-    if "secret" in values and values["secret"] is not None:
-        logger.debug(f"Updating secret for credential {credential_id}")
-        obj.encrypted_secret = encrypt_secret(values.pop("secret"))
+    replacement = values.pop("secret", None)
+    if replacement is not None:
+        obj.encrypted_secret = encrypt_secret(replacement)
     
     # Применяем остальные изменения
     for key, value in values.items():
         setattr(obj, key, value)
     
     try:
+        await audit(db, "credential.updated", "credential", credential_id, resource_name=obj.name,
+                    details={"changes": changed(before, {key: getattr(obj, key) for key in before})})
         await db.commit()
-    except Exception as e:
-        logger.error(f"Failed to update credential {credential_id}: {e}")
+    except Exception:
+        logger.exception("Credential update failed", extra={"event_code": "DATABASE_OPERATION_FAILED"})
         await db.rollback()
         raise HTTPException(
             status_code=409,

@@ -16,7 +16,7 @@ from app.core.config import settings
 from app.db.database import get_session
 from app.db.models import Asset, utcnow
 from app.db.software_registry import aliases, groups
-from app.services.audit import audit
+from app.services.audit import audit, changed
 from app.services.software_registry_projection import normalize
 from app.services.software_registry_query import (
     GroupInput, Rule, Selection, View, asset_software_links, filtered_rows, group_memberships,
@@ -171,11 +171,17 @@ async def save_group(db, payload, group_id=None):
         if group_id is None:
             statement = insert(groups).values(**values, created_at=values["updated_at"])
         else:
+            before = (await db.execute(select(groups).where(groups.c.id == group_id).with_for_update())).mappings().one_or_none()
             statement = update(groups).where(groups.c.id == group_id).values(**values)
         row = (await db.execute(statement.returning(*groups.c))).mappings().one_or_none()
         if row is None:
             raise HTTPException(404, "Software group not found")
-        await audit(db, "software_group.saved", "software_group", row["id"])
+        updates = changed(
+            {"name": before["name"], "rules": before["definition"].get("rules", [])},
+            {"name": row["name"], "rules": row["definition"].get("rules", [])},
+        ) if group_id is not None and before else {}
+        await audit(db, "software_group.created" if group_id is None else "software_group.updated",
+                    "software_group", row["id"], resource_name=row["name"], details={"changes": updates})
         await db.commit()
         return dict(row)
     except IntegrityError:

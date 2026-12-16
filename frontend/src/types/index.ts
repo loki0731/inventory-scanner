@@ -140,6 +140,14 @@ export type AuditEvent = {
   resource_id?: number | string | null;
   outcome: string;
   details?: unknown;
+  metadata?: unknown;
+  event_code?: string;
+  actor_name?: string | null;
+  actor_type?: string;
+  resource_name?: string | null;
+  request_id?: string | null;
+  correlation_id?: string | null;
+  source_ip?: string | null;
 };
 
 export type Paginated<T> = { items: T[]; total?: number };
@@ -174,6 +182,8 @@ export type ScanTargetResult = {
   error: string | null;
   result: {
     worker_id?: string | null;
+    attempt?: number;
+    stage_events?: { stage: string; status: string; reason_code?: string | null; duration_ms?: number | null }[];
     credential_attempts?: (Partial<ConnectionCheck> & { stage?: string; error?: string; duration_ms?: number; status?: string })[];
     hostname?: string | null;
     started_at?: string | null;

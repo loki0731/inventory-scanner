@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.core.config import settings
+from app.core.logging import bind_context, event, operation_id
 from app.db.database import SessionLocal, scan_lock_engine
 from app.db.models import ACTIVE_SCAN_PREDICATE, Asset, Scan, ScanTaskRun, ScanTaskTarget
 from app.services.catalogue_lock import lock_catalogue
@@ -19,6 +20,7 @@ from app.domain.task_credentials import task_credential_ids
 from app.services.audit import audit
 from app.services.scan_service import ScanResult, collect_scan, save_inventory, save_unavailable_inventory, scan_trace
 from app.services.task_results import save_task_target
+from app.services.scan_diagnostics import reason_for, safe_stages, stage_event
 
 logger = logging.getLogger(__name__)
 
@@ -47,8 +49,9 @@ def _try_asset_lock(asset_id: int):
 
 
 async def enqueue_scan(db: AsyncSession, asset_id: int, *, profile: str = "full_inventory") -> int:
+    correlation_id = operation_id()
     scan_id = await db.scalar(
-        insert(Scan).values(asset_id=asset_id, status="QUEUED", profile=profile)
+        insert(Scan).values(asset_id=asset_id, status="QUEUED", profile=profile, correlation_id=correlation_id)
         .on_conflict_do_nothing(
             index_elements=[Scan.asset_id], index_where=ACTIVE_SCAN_PREDICATE,
         )
@@ -56,7 +59,9 @@ async def enqueue_scan(db: AsyncSession, asset_id: int, *, profile: str = "full_
     )
     if scan_id is None:
         raise ActiveScanError(f"Asset {asset_id} already has an active scan")
-    await audit(db, "scan.created", "scan", scan_id)
+    with bind_context(correlation_id=correlation_id):
+        await audit(db, "scan.created", "scan", scan_id, details={"asset_id": asset_id, "profile": profile})
+        event(logger, logging.INFO, "SCAN_QUEUED", "Scan queued", scan_id=scan_id, asset_id=asset_id)
     return scan_id
 
 
@@ -87,7 +92,8 @@ async def cancel_scan(scan_id: int) -> tuple[Scan | None, bool]:
                 if scan.profile not in {"connection_check", "discovery"}:
                     asset.last_scan_status = scan.status
             await save_task_target(db, scan)
-            await audit(db, "scan.cancelled", "scan", scan.id)
+            with bind_context(correlation_id=scan.correlation_id or operation_id()):
+                await audit(db, "scan.cancelled", "scan", scan.id)
         return scan, True
 
 
@@ -125,7 +131,13 @@ async def claim_scan(
             return None
 
         scan.status = "RUNNING"
+        scan.correlation_id = scan.correlation_id or operation_id()
+        scan.attempt += 1
         scan.started_at = _now()
+        with bind_context(correlation_id=scan.correlation_id, scan_id=scan.id, asset_id=scan.asset_id,
+                          attempt=scan.attempt):
+            scan.stage_events = [*scan.stage_events[-300:], stage_event("configuration", "SUCCESS")]
+            event(logger, logging.INFO, "SCAN_STARTED", "Worker claimed scan")
         if worker_id:
             scan.worker_id = worker_id
             scan.worker_claim = str(uuid4())
@@ -177,8 +189,8 @@ async def recover_scans() -> None:
             else:
                 _requeue(scan, asset)
             await save_task_target(db, scan)
-            await audit(db, "scan.recovered", "scan", scan.id,
-                        details={"status": scan.status})
+            with bind_context(correlation_id=scan.correlation_id):
+                await audit(db, "scan.recovered", "scan", scan.id, details={"status": scan.status})
 
 
 async def _finish_scan(
@@ -200,7 +212,8 @@ async def _finish_scan(
         asset = await db.get(Asset, scan.asset_id)
 
         if scan.cancel_requested_at is not None:
-            result = ScanResult("CANCELLED", "Cancelled by user")
+            result = ScanResult("CANCELLED", "Cancelled by user",
+                                stage_events=result.stage_events if result is not None else [])
         if result is None:
             _requeue(scan, asset)
             await save_task_target(db, scan)
@@ -208,9 +221,16 @@ async def _finish_scan(
 
         scan.status = result.status
         scan.finished_at = _now()
-        scan.error = result.error
+        scan.error = reason_for(result.status) if result.error or result.status not in _COMPLETED_STATUSES else None
         scan.worker_expires_at = None
-        scan.diagnostics = result.credential_attempts
+        task_id = await db.scalar(select(ScanTaskRun.task_id).join(ScanTaskTarget).where(ScanTaskTarget.scan_id == scan.id))
+        scan.diagnostics = [
+            {"credential_id": item["credential_id"], "status": item["status"]}
+            for item in result.credential_attempts if isinstance(item, dict)
+            and type(item.get("credential_id")) is int
+            and isinstance(item.get("status"), str) and item.get("status") in {"SUCCESS", "PARTIAL_SUCCESS", "FAILED", "TIMEOUT", "AUTH_FAILED", "UNREACHABLE"}
+        ]
+        steps = safe_stages(result.stage_events, scan, task_id)
         scan.collectors_ok = result.collectors_ok
         scan.collectors_failed = result.collectors_failed
         probe = scan.profile in {"connection_check", "discovery"}
@@ -221,6 +241,7 @@ async def _finish_scan(
             if hostname:
                 asset.hostname = hostname
                 asset.pending_discovery = False
+        write_started = monotonic()
         if result.payload is not None:
             scan.software_count = len(result.payload["software"])
             if result.status in _COMPLETED_STATUSES:
@@ -228,20 +249,26 @@ async def _finish_scan(
         elif publish_unavailable and not probe and not asset.pending_discovery and result.status in {"AUTH_FAILED", "UNREACHABLE", "TIMEOUT", "FAILED"}:
             await save_unavailable_inventory(db, scan, asset)
 
-        await save_task_target(db, scan, result.payload, result.credential_attempts)
-
-        # The accepted cancellation was already recorded by the API.
-        if result.status != "CANCELLED":
+        with bind_context(correlation_id=scan.correlation_id, scan_id=scan.id, asset_id=scan.asset_id,
+                          task_id=task_id, attempt=scan.attempt, protocol="winrm" if asset.platform == "windows" else "ssh"):
             completed = result.status in _COMPLETED_STATUSES
-            await audit(
-                db, "scan.completed" if completed else "scan.failed", "scan", scan.id,
-                outcome="success" if completed else "failure",
-                details={
-                    "status": result.status, "software_count": scan.software_count,
-                    "collectors_ok": result.collectors_ok,
-                    "collectors_failed": result.collectors_failed,
-                },
-            )
+            steps.extend([
+                stage_event("persistence", "SUCCESS" if publish_unavailable else "FAILED", started=write_started,
+                            reason=None if publish_unavailable else "DATABASE_WRITE_FAILED"),
+                stage_event("completion", result.status, duration_ms=round((scan.finished_at - scan.started_at).total_seconds() * 1000)),
+            ])
+            scan.stage_events = [*scan.stage_events[-300:], *steps][-600:]
+            await save_task_target(db, scan, result.payload, result.credential_attempts)
+            event(logger, logging.WARNING if result.status == "PARTIAL_SUCCESS" else logging.INFO if completed else logging.ERROR,
+                  "SCAN_COMPLETED" if completed else "SCAN_FAILED", "Scan finished", status=result.status,
+                  error_code=reason_for(result.status), duration_ms=steps[-1]["duration_ms"])
+            if result.status != "CANCELLED":
+                await audit(db, "scan.completed" if completed else "scan.failed", "scan", scan.id,
+                            outcome="success" if completed else "failure", details={
+                                "status": result.status, "software_count": scan.software_count,
+                                "collectors_ok": result.collectors_ok, "collectors_failed": result.collectors_failed,
+                                "asset_id": scan.asset_id, "task_id": task_id,
+                            })
 
 
 async def _run_claim(
@@ -275,10 +302,11 @@ async def _run_claim(
                 return ScanResult("CANCELLED", "Cancelled by user")
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
-                stage = trace["stage"]
-                return ScanResult("TIMEOUT", f"{stage}: exceeded scan time budget ({budget}s)", credential_attempts=[{
-                    "stage": stage, "status": "TIMEOUT", "duration_ms": round((monotonic() - trace["started"]) * 1000),
-                }])
+                stage = "connection" if "connection" in trace["stage"].lower() else "software"
+                return ScanResult("TIMEOUT", "Scan time budget exceeded", stage_events=[
+                    stage_event(stage, "TIMEOUT", started=trace["started"],
+                                reason="CONNECTION_TIMEOUT" if stage == "connection" else "COMMAND_TIMEOUT"),
+                ])
             done, _ = await asyncio.wait({work}, timeout=min(remaining, _POLL_INTERVAL))
             if done and asyncio.get_running_loop().time() < deadline:
                 try:
@@ -307,16 +335,21 @@ async def process_next_scan(stopping: asyncio.Event) -> bool:
         # A synchronous WinRM call can outlast the deadline. Preserve the
         # transaction's advisory lock while the transport drains.
         await lock_connection.exec_driver_sql("SET LOCAL idle_in_transaction_session_timeout = 0")
-        result = await _run_claim(scan, lock_connection, stopping)
+        task_id = await lock_connection.scalar(select(ScanTaskRun.task_id).join(ScanTaskTarget)
+                                               .where(ScanTaskTarget.scan_id == scan.id))
+        with bind_context(correlation_id=scan.correlation_id, scan_id=scan.id, asset_id=scan.asset_id,
+                          attempt=scan.attempt, task_id=task_id):
+            result = await _run_claim(scan, lock_connection, stopping)
 
-        try:
-            await _finish_scan(lock_connection, scan.id, result)
-        except Exception:
-            logger.exception("Could not persist result of scan %s", scan.id)
-            await _finish_scan(
-                lock_connection, scan.id, ScanResult("FAILED", "Could not persist scan result"),
-                publish_unavailable=False,
-            )
+            try:
+                await _finish_scan(lock_connection, scan.id, result)
+            except Exception:
+                event(logger, logging.ERROR, "DATABASE_OPERATION_FAILED", "Could not persist scan result",
+                          error_code="DATABASE_WRITE_FAILED", exc_info=True)
+                await _finish_scan(
+                    lock_connection, scan.id, ScanResult("FAILED", "Could not persist scan result"),
+                    publish_unavailable=False,
+                )
         return True
 
 

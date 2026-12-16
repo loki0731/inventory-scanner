@@ -72,7 +72,7 @@ Get-ItemProperty $paths -ErrorAction SilentlyContinue |
         try:
             raw = await connection.run(self._PS)
         except Exception as exc:
-            logger.warning("registry collector failed: %s", exc)
+            logger.warning("registry collector failed", exc_info=True, extra={"event_code": "COLLECTOR_FAILED"})
             raise
 
         raw = raw.strip()
@@ -82,7 +82,7 @@ Get-ItemProperty $paths -ErrorAction SilentlyContinue |
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
-            logger.warning("registry: bad JSON (%s)", exc)
+            logger.warning("registry: bad JSON", exc_info=True, extra={"event_code": "COLLECTOR_FAILED"})
             raise
 
         if isinstance(data, dict):

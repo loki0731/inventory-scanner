@@ -5,6 +5,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services.scan_diagnostics import diagnostic_line, reason_for
 from app.core.auth import require_permission
 from app.db.database import get_session
 from app.db.models import Asset, Scan
@@ -83,13 +84,14 @@ async def download_scan_log(db: AsyncSession = Depends(get_session)):
             if not rows:
                 break
             for scan, ip in rows:
-                error = " ".join((scan.error or "").split())
+                error = reason_for(scan.status)
                 yield (
                     f"\nScan #{scan.id} | {ip} | {scan.status}\n"
                     f"  Started: {scan.started_at or '—'}\n"
                     f"  Finished: {scan.finished_at or '—'}\n"
                     f"  Software: {scan.software_count}\n"
                     + (f"  Reason: {error}\n" if error else "")
+                    + "".join(f"  {diagnostic_line(entry)}\n" for entry in scan.stage_events)
                 )
             before = rows[-1][0].id
 

@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.logging import set_context
 from app.core.permissions import PERMISSIONS
 from app.db.database import get_session
 from app.db.models import AccessRole, AccountSession, UserAccount, utcnow
@@ -50,6 +51,7 @@ async def current_principal(request: Request, db: AsyncSession = Depends(get_ses
         if valid_api_authorization(authorization):
             principal = Principal("API administrator", frozenset(PERMISSIONS))
             db.info["principal"] = principal
+            set_context(principal=principal, user_id=principal.user_id)
             return principal
         raise HTTPException(401, "Authentication required")
 
@@ -72,12 +74,18 @@ async def current_principal(request: Request, db: AsyncSession = Depends(get_ses
     user, grants = row
     principal = Principal(user.username, frozenset(grants or ()), user.id)
     db.info["principal"] = principal
+    set_context(principal=principal, user_id=principal.user_id)
     return principal
 
 
 def require_permission(permission: str):
-    async def authorize(principal: Principal = Depends(current_principal)) -> Principal:
+    async def authorize(principal: Principal = Depends(current_principal),
+                        db: AsyncSession = Depends(get_session)) -> Principal:
         if principal.allows(permission):
             return principal
+        from app.services.audit import audit
+
+        await audit(db, "access.denied", "permission", permission, outcome="failure")
+        await db.commit()
         raise HTTPException(403, "You do not have permission for this action")
     return authorize

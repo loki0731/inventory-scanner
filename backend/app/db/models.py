@@ -77,6 +77,9 @@ class Scan(Base):
     worker_claim: Mapped[str | None] = mapped_column(String(36))
     worker_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     profile: Mapped[str] = mapped_column(String(32), default="full_inventory", server_default="full_inventory")
+    correlation_id: Mapped[str | None] = mapped_column(String(32))
+    attempt: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
+    stage_events: Mapped[list[dict]] = mapped_column(JSON, default=list, server_default=text("'[]'"))
     diagnostics: Mapped[list[dict]] = mapped_column(JSON, default=list, server_default=text("'[]'"))
     cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     __table_args__ = (
@@ -102,6 +105,7 @@ class ScanTaskRun(Base):
     task_id: Mapped[int] = mapped_column(ForeignKey("scan_tasks.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(160))
     configuration: Mapped[dict] = mapped_column(JSON)
+    correlation_id: Mapped[str | None] = mapped_column(String(32))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -191,6 +195,14 @@ class AuditEvent(Base):
     resource_type: Mapped[str] = mapped_column(String(64))
     resource_id: Mapped[str | None] = mapped_column(String(128))
     outcome: Mapped[str] = mapped_column(String(32), default="success")
+    event_code: Mapped[str | None] = mapped_column(String(128), index=True)
+    actor_type: Mapped[str | None] = mapped_column(String(16), index=True)
+    actor_id: Mapped[int | None] = mapped_column(index=True)
+    actor_name: Mapped[str | None] = mapped_column(String(128))
+    resource_name: Mapped[str | None] = mapped_column(String(255))
+    request_id: Mapped[str | None] = mapped_column(String(32), index=True)
+    correlation_id: Mapped[str | None] = mapped_column(String(32), index=True)
+    source_ip: Mapped[str | None] = mapped_column(String(64))
     details: Mapped[dict | None] = mapped_column(JSON)
 
 

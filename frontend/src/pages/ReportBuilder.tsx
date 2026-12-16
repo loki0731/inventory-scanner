@@ -44,11 +44,16 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
   const queryClient = useQueryClient();
   const [loadedScope, setLoadedScope] = useState<Scope>();
   const [jobId, setJobId] = useState<number>();
-  const [source, setSource] = useState(params.get('source') === 'assets' ? 'assets' : 'software_installations');
+  const sourceParam = params.get('source') || '';
+  const [source, setSource] = useState(metadata.sources[sourceParam] ? sourceParam : 'software_installations');
+  const [auditQuery, setAuditQuery] = useState<Record<string, string> | null>(() => {
+    try { return JSON.parse(params.get('audit') || 'null'); } catch { return null; }
+  });
+  const auditSource = source === 'audit_log';
   const [layout, setLayout] = useState(Object.keys(metadata.sources[source].layouts)[0]);
   const activeSource = metadata.sources[source];
   const activeLayout = activeSource.layouts[layout];
-  const [title, setTitle] = useState('Inventory report');
+  const [title, setTitle] = useState(auditSource ? 'Audit log' : 'Inventory report');
   const [filename, setFilename] = useState('');
   const [format, setFormat] = useState<SoftwareReportFormat>('xlsx');
   const [options, setOptions] = useState(documentDefaults);
@@ -98,6 +103,7 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
   }
   function changeSource(nextSource: string) {
     setSource(nextSource);
+    if (nextSource === 'audit_log') { setScopeType('all_assets'); setScopeChoices([]); }
     changeLayout(nextSource, Object.keys(metadata.sources[nextSource].layouts)[0]);
     setFilters(emptyGroup()); setVendors([]); setProducts([]); setSoftwareGroups([]);
     setVersion(''); setSoftwareMode('matching_only'); setRemoved(false);
@@ -134,19 +140,20 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
     const advanced = cleanGroup(filters);
     if (conditions.length && (filters.conditions.length || filters.operator === 'NOT')) conditions.push(advanced);
     const configuration: ReportConfig = {
-      schema_version: 1, title, filename: filename.trim() || undefined, data_source: source, scope,
-      filters: conditions.length ? { ...emptyGroup(), conditions } : advanced, columns, layout, sorting, group_by: groupBy || undefined,
+      schema_version: 1, title, filename: filename.trim() || undefined, data_source: source,
+      scope: auditSource ? { type: 'all_assets' } : scope, audit_query: auditSource ? auditQuery : undefined,
+      filters: !auditSource && conditions.length ? { ...emptyGroup(), conditions } : advanced, columns, layout, sorting, group_by: groupBy || undefined,
       format, options, software_mode: softwareMode, include_removed: removed,
       matrix_products: layout === 'matrix' ? matrixProducts.map((item) => item.value) : [], matrix_value: matrixValue,
     };
     return JSON.stringify(configuration);
-  }, [loadedScope, scopeType, scopeChoices, networks, params, filters, source, vendors, products, softwareGroups, projects, version, os, ip,
+  }, [auditSource, auditQuery, loadedScope, scopeType, scopeChoices, networks, params, filters, source, vendors, products, softwareGroups, projects, version, os, ip,
     status, title, filename, columns, layout, sorting, groupBy, format, options, softwareMode, removed, matrixProducts, matrixValue]);
 
   const offset = page.forConfiguration === serialized ? page.offset : 0;
   const preview = previewResult?.configuration === serialized && previewResult.data.offset === offset ? previewResult.data : undefined;
   const ready = !!title.trim() && !!columns.length && (layout !== 'matrix' || matrixProducts.length > 0)
-    && (!scopeLookup || scopeChoices.length > 0) && (scopeType !== 'selected_networks' || lines(networks).length > 0);
+    && (auditSource || ((!scopeLookup || scopeChoices.length > 0) && (scopeType !== 'selected_networks' || lines(networks).length > 0)));
   useEffect(() => {
     setPreview(undefined); setPreviewError(''); setWorking(ready);
     if (!ready) return;
@@ -162,6 +169,7 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
   }, [serialized, offset, refresh, ready]);
 
   function loadConfiguration(config: ReportConfig) {
+    setAuditQuery(config.audit_query || null);
     setSource(config.data_source); setLayout(config.layout); setTitle(config.title);
     setFilename(config.filename || ''); setFormat(config.format); setOptions({ ...documentDefaults, ...config.options });
     setLoadedScope(config.scope); setScopeType(config.scope.type);
@@ -214,7 +222,7 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
             {Object.entries(metadata.sources).map(([id, value]) => <option key={id} value={id}>{value.label}</option>)}
           </select></label>
         </div></details>
-        <details open><summary>Asset scope</summary><div className="report-fields">
+        {!auditSource && <details open><summary>Asset scope</summary><div className="report-fields">
           <label>Include <select value={scopeType} onChange={(event) => { setScopeType(event.target.value); setScopeChoices([]); }}>
             {Object.entries(scopeLabels).filter(([id]) => id !== 'current_selection' || currentScope).map(([id, label]) =>
               <option value={id} key={id}>{label}</option>)}
@@ -224,8 +232,11 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
             onChange={(event) => setNetworks(event.target.value)} /></label>}
           {scopeType === 'current_selection' && <small className="muted">{selectedCount > 0
             ? selectedCount + ' selected assets' : selectionLabels.filter(Boolean).join(' · ') || 'All matching assets'}</small>}
-        </div></details>
+        </div></details>}
         <details><summary>Filters</summary><div className="report-fields">
+          {auditSource && auditQuery && <div className="actions"><span>Using filters from Audit Log</span>
+            <button type="button" onClick={() => setAuditQuery(null)}>Clear audit filters</button></div>}
+          {!auditSource && <>
           <ReportChoices label="Vendors" kind="vendors" choices={vendors} onChange={(value) => { setVendors(value); setProducts([]); }} />
           <ReportChoices key={vendors.map((item) => item.value).join(',')} label="Products" kind="products" choices={products}
             vendors={vendors.map((item) => item.value)} onChange={setProducts} />
@@ -242,6 +253,7 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
               <option value="TIMEOUT">Timed out</option>
             </select></label>
           </div>
+          </>}
           <h4>Advanced conditions</h4>
           <QueryGroup group={filters} ids={softwareIds} fields={fields} onChange={setFilters} />
           {source === 'software_installations' && layout !== 'matrix' && <label>Software included
@@ -335,7 +347,7 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
           Large result set ({preview.statistics.rows.toLocaleString()} rows). Follow generation in Export history.
         </p>}
         {preview && <>
-          <div className="report-preview-stats">{Object.entries(preview.statistics).map(([key, count]) =>
+          <div className="report-preview-stats">{Object.entries(preview.statistics).filter(([key]) => !auditSource || key === "rows").map(([key, count]) =>
             <span key={key}><strong>{count.toLocaleString()}</strong> {key}</span>)}</div>
           <div className="table-wrap">
             <table className="compact-table">

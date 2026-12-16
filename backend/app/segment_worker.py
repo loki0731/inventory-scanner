@@ -12,6 +12,7 @@ import httpx
 # The isolated worker has no access to the controller's credential key.
 os.environ.setdefault("CREDENTIAL_ENCRYPTION_KEY", secrets.token_urlsafe(32) + "=")
 
+from app.core.logging import bind_context, configure_logging, event
 from app.core.config import settings
 from app.db.models import Asset, Credential
 from app.services.scan_service import ScanResult, collect_for_target
@@ -34,6 +35,13 @@ async def _heartbeat(client, path, headers, collection):
 
 
 async def _run_job(client: httpx.AsyncClient, job: dict):
+    with bind_context(correlation_id=job.get("correlation_id"), scan_id=job["scan_id"], asset_id=job["asset"]["id"],
+                      task_id=job.get("task_id"), attempt=job.get("attempt")):
+        event(log, logging.INFO, "REMOTE_SCAN_STARTED", "Segment worker started collecting")
+        await _collect_job(client, job)
+
+
+async def _collect_job(client: httpx.AsyncClient, job: dict):
     asset = Asset(**job["asset"])
     credentials = {}
     for entry in job["credentials"]:
@@ -100,5 +108,5 @@ async def main():
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
+    configure_logging()
     asyncio.run(main())

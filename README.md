@@ -104,4 +104,5 @@ Set `INVENTORY_TEST_URL` to test an instance at an address other than `http://12
 | [Importer requirements](docs/cve-monitor-tz.md) | Validation, idempotency, and historical snapshots |
 | [Inventory data formats](docs/inventory-schema.md) | Scan snapshots and the versioned export schema |
 | [Security and access](docs/security.md) | Credential handling, accounts, roles, and secure deployment |
+| [Logging and audit](docs/logging.md) | Technical events, audit, scan diagnostics, and retention |
 | [Frontend](frontend/README.md) | Local development, production serving, and routes |

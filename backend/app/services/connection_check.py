@@ -59,7 +59,11 @@ async def check_connection(asset: Asset, credential: Credential, *, secret: str 
             stages.append({"stage": stage, "status": "SUCCESS", "duration_ms": round((monotonic() - started) * 1000)})
         except Exception as exc:
             code = getattr(exc, "status", None) or classify_error(exc)
-            stages.append({"stage": stage, "status": code, "duration_ms": round((monotonic() - started) * 1000)})
+            reason = ("CONNECTION_REFUSED" if isinstance(exc, ConnectionRefusedError) else
+                      "CONNECTION_TIMEOUT" if stage in {"connection", "authentication"} and code == "TIMEOUT" else
+                      "DATA_PARSE_FAILED" if stage == "parse" else None)
+            stages.append({"stage": stage, "status": code, "duration_ms": round((monotonic() - started) * 1000),
+                           "reason_code": reason})
             stages += [{"stage": name, "status": "SKIPPED", "duration_ms": None} for name in STAGES[len(stages):]]
         finally:
             if connection is not None:

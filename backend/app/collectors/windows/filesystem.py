@@ -176,7 +176,7 @@ foreach ($dir in $customDirs)  { if (Test-Path $dir) { Process-Dir $dir 2 } }
         try:
             raw = await connection.run(self._PS.replace("__CONFIGURED_PATHS__", encoded))
         except Exception as exc:
-            logger.warning("filesystem collector failed: %s", exc)
+            logger.warning("filesystem collector failed", exc_info=True, extra={"event_code": "COLLECTOR_FAILED"})
             raise
 
         raw = raw.strip()

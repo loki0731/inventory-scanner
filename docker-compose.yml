@@ -1,5 +1,12 @@
+x-logging: &kage-logging
+  driver: json-file
+  options:
+    max-size: ${DOCKER_LOG_MAX_SIZE:-50m}
+    max-file: "${DOCKER_LOG_MAX_FILE:-5}"
+
 services:
   postgres:
+    logging: *kage-logging
     image: postgres:16.4
     environment:
       POSTGRES_DB: inventory
@@ -14,8 +21,13 @@ services:
       retries: 10
       start_period: 5s
   backend:
+    logging: *kage-logging
     build: ./backend
     environment:
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      AUDIT_RETENTION_DAYS: ${AUDIT_RETENTION_DAYS:-0}
+      SCAN_DIAGNOSTICS_RETENTION_DAYS: ${SCAN_DIAGNOSTICS_RETENTION_DAYS:-0}
       DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://scanner:scanner@postgres:5432/inventory}
       INVENTORY_EXPORT_MAX_BYTES: ${INVENTORY_EXPORT_MAX_BYTES:-67108864}
       API_TOKEN: ${API_TOKEN:-}
@@ -44,6 +56,7 @@ services:
       retries: 5
       start_period: 20s
   frontend:
+    logging: *kage-logging
     build: ./frontend
     ports: ["3000:80"]
     depends_on:

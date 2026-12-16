@@ -6,6 +6,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy import select
 
 from app.core.config import settings
+from app.core.logging import bind_context, event, operation_id
 from app.db.database import SessionLocal
 from app.db.models import Asset, ScanTask
 from app.services.catalogue_lock import lock_catalogue
@@ -42,12 +43,14 @@ async def scheduled_scan_pass():
                 if slot is None or (asset.last_scheduled_at and asset.last_scheduled_at >= slot):
                     continue
                 try:
-                    await enqueue_scan(db, asset_id)
+                    with bind_context(actor_type="scheduler", correlation_id=operation_id()):
+                        await enqueue_scan(db, asset_id)
                 except ActiveScanError:
                     pass
                 asset.last_scheduled_at = slot
         except Exception:
-            log.exception("Could not schedule scan for asset %s", asset_id)
+            event(log, logging.ERROR, "SCHEDULER_SCAN_FAILED", "Could not schedule scan",
+                  asset_id=asset_id, exc_info=True)
 
 
 async def scheduled_task_pass():
@@ -70,15 +73,25 @@ async def scheduled_task_pass():
                 if current.last_scheduled_at and current.last_scheduled_at >= slot:
                     continue
                 if not await task_has_active_run(db, current.id):
-                    await start_run(db, current, select_task_targets(current.configuration["targets"]))
+                    with bind_context(actor_type="scheduler", correlation_id=operation_id()):
+                        await start_run(db, current, select_task_targets(current.configuration["targets"]))
                     current.last_scheduled_at = slot
-        except HTTPException as error:
-            log.warning("Scheduled task %s could not start: %s", task.id, error.detail)
+        except HTTPException:
+            event(log, logging.WARNING, "SCHEDULER_TASK_SKIPPED", "Scheduled task could not start", task_id=task.id)
         except Exception:
-            log.exception("Could not schedule task %s", task.id)
+            event(log, logging.ERROR, "SCHEDULER_TASK_FAILED", "Could not schedule task", task_id=task.id, exc_info=True)
+
+
+async def retain_logs():
+    from app.services.log_retention import prune_logs
+    async with SessionLocal.begin() as db:
+        await prune_logs(db)
 
 
 def start_scheduler():
+    if settings.audit_retention_days or settings.scan_diagnostics_retention_days:
+        scheduler.add_job(retain_logs, "interval", minutes=5, id="log-retention",
+                          replace_existing=True, coalesce=True, max_instances=1)
     scheduler.add_job(
         scheduled_scan_pass, "interval", seconds=settings.scheduler_interval,
         id="inventory-scheduler", replace_existing=True, coalesce=True, max_instances=1,

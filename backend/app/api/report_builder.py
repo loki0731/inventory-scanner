@@ -8,6 +8,7 @@ from sqlalchemy import Text, cast, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.logging import bind_context
 from app.core.auth import Principal, current_principal, require_permission
 from app.db.database import get_session
 from app.db.models import Asset, Project, utcnow
@@ -17,6 +18,7 @@ from app.services.report_engine import build_dataset, json_text_items
 from app.services.report_fields import Config, DEFAULTS, FIELDS, SOURCES, ReportConfig, available_column, filter_domains
 from app.services.software_registry_query import inventory_base, text_match
 from app.services.report_output import consistent_dataset, dataset_row, identifier_columns, report_response, validate_export_configuration
+from app.services.audit import audit, changed
 from app.services.report_jobs import ACTIVE, actor_key, execute_export, public_job, record_export
 from pydantic import Field
 
@@ -27,8 +29,13 @@ router = APIRouter(
 )
 
 
+def validate_report_access(source, principal):
+    if source == "audit_log" and not principal.allows("audit:read"):
+        raise HTTPException(403, "Audit read permission is required")
+
+
 @router.get("/fields")
-async def report_fields():
+async def report_fields(principal: Principal = Depends(current_principal)):
     return {
         "sources": {key: {"label": label, "layouts": {
             layout: {"columns": [field_id for field_id, field in FIELDS.items()
@@ -39,7 +46,7 @@ async def report_fields():
                         if field.filter_domain in filter_domains(key)
                         and not (key == "software_changes" and field.filter_domain == "software" and
                                  field.key in {"path", "installed_on", "status", "is_present", "freshness", "first_seen", "last_seen"})]}
-                    for key, (label, layouts) in SOURCES.items()},
+                    for key, (label, layouts) in SOURCES.items() if key != "audit_log" or principal.allows("audit:read")},
         "fields": {key: field.metadata(key) for key, field in FIELDS.items()},
     }
 
@@ -87,7 +94,9 @@ async def options(kind: Lookup, db: AsyncSession = Depends(get_session), q: str 
 
 @router.post("/preview")
 async def preview(configuration: ReportConfig, db: AsyncSession = Depends(get_session),
-                  offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=50)):
+                  offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=50),
+                  principal: Principal = Depends(current_principal)):
+    validate_report_access(configuration.data_source, principal)
     dataset, stats = await consistent_dataset(db, configuration)
     records = await db.execute(dataset.query.offset(offset).limit(limit))
     identifiers = identifier_columns(configuration)
@@ -108,7 +117,10 @@ class TemplateInput(Config):
 
 
 def template_access(principal):
-    return or_(ReportTemplate.actor == actor_key(principal), ReportTemplate.visibility == "shared")
+    visible = or_(ReportTemplate.actor == actor_key(principal), ReportTemplate.visibility == "shared")
+    if principal.allows("audit:read"):
+        return visible
+    return visible & (ReportTemplate.configuration["data_source"].astext != "audit_log")
 
 
 def may_edit(template, principal):
@@ -131,6 +143,7 @@ async def get_template(db, template_id, principal, lock=False):
 
 
 async def validate_template(db, payload, principal):
+    validate_report_access(payload.configuration.data_source, principal)
     if payload.visibility == "shared" and not principal.allows("access:manage"):
         raise HTTPException(403, "Sharing templates requires access management permission")
     try:
@@ -166,6 +179,8 @@ async def save_template(payload: TemplateInput, db: AsyncSession = Depends(get_s
     await validate_template(db, payload, principal)
     row = ReportTemplate(**definition(payload), owner_id=principal.user_id, actor=actor_key(principal))
     db.add(row)
+    await db.flush()
+    await audit(db, "report_template.created", "report_template", row.id, resource_name=row.name)
     await db.commit()
     await db.refresh(row)
     return template_document(row, principal)
@@ -184,6 +199,8 @@ async def import_template(payload: TemplateInput, db: AsyncSession = Depends(get
         **values, owner_id=principal.user_id, actor=actor, import_key=digest
     ).on_conflict_do_nothing(constraint="uq_report_template_import").returning(ReportTemplate.id))
     row = await db.scalar(select(ReportTemplate).where(ReportTemplate.actor == actor, ReportTemplate.import_key == digest))
+    if new_id is not None:
+        await audit(db, "report_template.imported", "report_template", new_id, resource_name=row.name)
     await db.commit()
     return {"imported": new_id is not None, "template": template_document(row, principal)}
 
@@ -200,8 +217,11 @@ async def update_template(template_id: int, payload: TemplateInput, db: AsyncSes
     if not may_edit(row, principal):
         raise HTTPException(403, "You cannot edit this template")
     await validate_template(db, payload, principal)
+    before = {"name": row.name, "visibility": row.visibility}
     for key, value in definition(payload).items():
         setattr(row, key, value)
+    await audit(db, "report_template.updated", "report_template", row.id, resource_name=row.name,
+                details={"changes": changed(before, {"name": row.name, "visibility": row.visibility})})
     await db.commit()
     await db.refresh(row)
     return template_document(row, principal)
@@ -213,6 +233,8 @@ async def copy_template(template_id: int, db: AsyncSession = Depends(get_session
     copy = ReportTemplate(name=row.name[:113] + " (copy)", description=row.description, visibility="personal",
                           configuration=row.configuration, owner_id=principal.user_id, actor=actor_key(principal))
     db.add(copy)
+    await db.flush()
+    await audit(db, "report_template.copied", "report_template", copy.id, resource_name=copy.name)
     await db.commit()
     await db.refresh(copy)
     return template_document(copy, principal)
@@ -224,6 +246,7 @@ async def delete_template(template_id: int, db: AsyncSession = Depends(get_sessi
     row = await get_template(db, template_id, principal, lock=True)
     if not may_edit(row, principal):
         raise HTTPException(403, "You cannot delete this template")
+    await audit(db, "report_template.deleted", "report_template", row.id, resource_name=row.name)
     await db.delete(row)
     await db.commit()
 
@@ -232,10 +255,12 @@ async def own_export(db, export_id, principal):
     row = await db.scalar(select(ReportExport).where(ReportExport.id == export_id, ReportExport.actor == actor_key(principal)))
     if row is None:
         raise HTTPException(404, "Report export not found")
+    validate_report_access(row.configuration["data_source"], principal)
     return row
 
 
 async def enqueue_report(db, configuration, principal):
+    validate_report_access(configuration.data_source, principal)
     validate_export_configuration(configuration)
     try:
         await build_dataset(db, configuration)
@@ -253,10 +278,18 @@ async def enqueue_report(db, configuration, principal):
 @router.post("/download")
 async def download(configuration: ReportConfig, db: AsyncSession = Depends(get_session),
                    principal: Principal = Depends(current_principal)):
+    validate_report_access(configuration.data_source, principal)
     validate_export_configuration(configuration)
     job = await record_export(db, configuration, principal, queued=False)
-    created = job.created_at
+    job_id, created, correlation_id = job.id, job.created_at, job.correlation_id
     content = await execute_export(db, job)
+    totals = (await db.execute(select(ReportExport.rows, ReportExport.assets).where(ReportExport.id == job_id))).one()
+    with bind_context(correlation_id=correlation_id):
+        await audit(db, "report.downloaded", "report_export", job_id, details={
+            "format": configuration.format, "data_source": configuration.data_source,
+            "rows": totals.rows, "assets": totals.assets,
+        })
+    await db.commit()
     return report_response(content, configuration, created)
 
 
@@ -269,8 +302,10 @@ async def enqueue(configuration: ReportConfig, db: AsyncSession = Depends(get_se
 @router.get("/exports")
 async def exports(db: AsyncSession = Depends(get_session), principal: Principal = Depends(current_principal),
                   offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100)):
-    rows = (await db.scalars(select(ReportExport).where(ReportExport.actor == actor_key(principal))
-                             .order_by(ReportExport.id.desc()).offset(offset).limit(limit + 1))).all()
+    query = select(ReportExport).where(ReportExport.actor == actor_key(principal))
+    if not principal.allows("audit:read"):
+        query = query.where(ReportExport.configuration["data_source"].astext != "audit_log")
+    rows = (await db.scalars(query.order_by(ReportExport.id.desc()).offset(offset).limit(limit + 1))).all()
     return {"items": [public_job(row) for row in rows[:limit]], "next_offset": offset + limit if len(rows) > limit else None}
 
 
@@ -291,12 +326,16 @@ async def repeat_export(export_id: int, db: AsyncSession = Depends(get_session),
 @router.post("/exports/{export_id}/cancel", status_code=204)
 async def cancel_export(export_id: int, db: AsyncSession = Depends(get_session),
                         principal: Principal = Depends(current_principal)):
-    await own_export(db, export_id, principal)
+    job = await own_export(db, export_id, principal)
     result = await db.execute(update(ReportExport).where(
         ReportExport.id == export_id, ReportExport.status.in_(ACTIVE),
     ).values(status="Cancelled", finished_at=utcnow()))
     if not result.rowcount:
         raise HTTPException(409, "Export is no longer active")
+    with bind_context(correlation_id=job.correlation_id):
+        await audit(db, "report.cancelled", "report_export", export_id, details={
+            "format": job.configuration["format"], "data_source": job.configuration["data_source"],
+        })
     await db.commit()
 
 
@@ -308,6 +347,12 @@ async def artifact(export_id: int, db: AsyncSession = Depends(get_session), prin
     content = await db.scalar(select(ReportArtifact.content).where(ReportArtifact.export_id == export_id))
     if content is None:
         raise HTTPException(404, "Report file is unavailable. Run the report again.")
+    with bind_context(correlation_id=job.correlation_id):
+        await audit(db, "report.downloaded", "report_export", job.id, details={
+            "format": job.configuration["format"], "data_source": job.configuration["data_source"],
+            "rows": job.rows, "assets": job.assets,
+        })
+    await db.commit()
     return report_response(content, ReportConfig.model_validate(job.configuration), job.created_at)
 
 

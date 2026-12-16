@@ -37,6 +37,7 @@ class ReportExport(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     owner_id: Mapped[int | None] = mapped_column(ForeignKey("user_accounts.id", ondelete="CASCADE"))
     actor: Mapped[str] = mapped_column(String(80), index=True)
+    correlation_id: Mapped[str | None] = mapped_column(String(32))
     initiator: Mapped[str] = mapped_column(String(80))
     configuration: Mapped[dict] = mapped_column(JSONB)
     status: Mapped[str] = mapped_column(String(12))

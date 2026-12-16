@@ -110,6 +110,9 @@ async def generate_document(db, configuration, progress=None):
         ))])
     if options.include_summary:
         metadata.extend((key.title(), value) for key, value in stats.items())
+    if options.include_filters and configuration.audit_query:
+        metadata.append(("Audit filters", json.dumps(configuration.audit_query.model_dump(
+            mode="json", exclude_defaults=True, exclude_none=True), ensure_ascii=False)))
     if options.include_filters and configuration.filters.conditions:
         metadata.append(("Filters", json.dumps(configuration.filters.model_dump(exclude_none=True), ensure_ascii=False)))
     style = ReportStyle(page_size=options.page_size, orientation=options.orientation, font_size=options.font_size,
