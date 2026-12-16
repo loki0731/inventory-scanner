@@ -43,7 +43,13 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
 }
 
 async function saveDownload(response: Response, fallback: string) {
-  const filename = response.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/)?.[1] || fallback;
+  const disposition = response.headers.get('Content-Disposition') || '';
+  const ascii = disposition.match(/filename="([^"]+)"/)?.[1] || fallback;
+  const encoded = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+  let filename = ascii;
+  if (encoded) {
+    try { filename = decodeURIComponent(encoded); } catch { /* use the ASCII fallback */ }
+  }
   const url = URL.createObjectURL(await response.blob());
   const link = document.createElement('a');
   link.href = url;
@@ -104,4 +110,9 @@ export async function downloadRegistryReport(selection: { format: SoftwareReport
     method: 'POST', body: JSON.stringify(selection),
   });
   await saveDownload(response, 'software_inventory.' + selection.format);
+}
+
+export async function downloadReportFile(id: number, format: string) {
+  const response = await request('/exports/reports/exports/' + id + '/file');
+  await saveDownload(response, 'inventory_report.' + format);
 }

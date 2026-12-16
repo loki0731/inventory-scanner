@@ -220,6 +220,7 @@ export function SoftwareInventory() {
       <h2>Software Inventory</h2>
       <span className="muted">{scope ? scopeName || 'Selected scope' : 'All Assets'}</span>
       {canManage && <button type="button" onClick={() => setAliasesOpen(true)}>Normalization aliases</button>}
+      {canExport && <Link className="table-link" to="/reports">Report Builder</Link>}
       {canExport && <Link className="cve-export-link" to="/software/export">CVE Monitor JSON</Link>}
     </div>
     <div className="registry-counts" aria-label="Inventory statistics">

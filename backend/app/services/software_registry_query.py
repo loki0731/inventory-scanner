@@ -106,6 +106,7 @@ def inventory_base(history=False):
                                             vendor_alias.c.original == func.lower(table.c.base_vendor))))
     fields = [
         table.c.asset_id, asset.c.ip_address.label("ip"), asset.c.hostname, asset.c.fqdn,
+        asset.c.platform.label("observed_platform"),
         asset.c.segment, cast(asset.c.projects, JSONB).label("project"),
         cast(asset.c.tags, JSONB).label("asset_group"), table.c.os,
         name.label("name"), vendor.label("vendor"), table.c.original_name, table.c.original_vendor,

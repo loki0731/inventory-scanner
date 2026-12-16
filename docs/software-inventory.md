@@ -54,3 +54,17 @@ The backend entrypoint applies `alembic upgrade head` during startup. For a manu
 cd backend
 TEST_DATABASE_URL=postgresql+asyncpg://user:password@localhost/test python -m pytest -q
 ```
+
+## Report Builder
+
+Open **Report Builder** from the main menu or pass the current filters and selected assets from **Assets**. Choose a data source, asset scope, table layout, and columns. Filters apply independently of the columns shown. Preview pages contain 25 rows in the interface. Downloads use the full result.
+
+Use **Matching software only** to keep installations that satisfy the filter. **All software on matching assets** first identifies matching hosts, then includes their other installations. An installation-level **Not equals** condition filters individual rows. **Asset lacks matching software** requires current, complete coverage of the relevant sources on the whole asset.
+
+A matrix displays every observed version. Stale observations are marked. An empty cell reports confirmed absence only when a fresh complete inventory verified all known applicable package sources. Otherwise it reports **Unknown**. Matrix reports support up to 24 products. Save reusable templates on the server or import older column templates from the browser.
+
+Hardware and network fields come from retained snapshots. Available fields depend on the collectors and layout. Dotted numeric versions support release ordering and range comparisons. Other version formats support exact and text matching. The report download inherits the configured inventory export size limit.
+
+The authenticated endpoints under `/api/v1/exports/reports` expose field metadata, paginated lookup options, preview, and download. Preview and download accept the same versioned report configuration. Both require inventory read access and export access.
+
+See [Report Builder Phase 2](report-builder-phase-2.md) for export history, retention, access rules, workload measurements and upgrade commands.

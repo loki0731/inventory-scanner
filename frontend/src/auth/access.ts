@@ -22,11 +22,13 @@ export const sections = [
   { path: '/scans', title: 'Scan Tasks', icon: '◷', permission: 'scans:read' },
   { path: '/inventory', title: 'Inventory', icon: '☷', permission: 'inventory:read' },
   { path: '/software', title: 'Software Inventory', icon: '▤', permission: 'inventory:read' },
+  { path: '/reports', title: 'Report Builder', icon: '▤', permission: 'exports:read' },
   { path: '/audit', title: 'Audit Log', icon: '≡', permission: 'audit:read' },
   { path: '/access', title: 'Access management', icon: '⚿', permission: 'access:manage' },
 ] as const;
 
 export function sectionDestination(identity: Identity | null, section: typeof sections[number]) {
+  if (section.path === '/reports' && !allows(identity, 'inventory:read')) return;
   if (allows(identity, section.permission)) return section.path;
   if (section.path === '/software' && allows(identity, 'exports:read')) return '/software/export';
 }

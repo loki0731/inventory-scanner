@@ -17,6 +17,7 @@ import { Credentials } from './pages/Credentials';
 import { Scans } from './pages/Scans';
 import { Inventory } from './pages/Inventory';
 import { SoftwareInventory } from './pages/SoftwareInventory';
+import { ReportBuilder } from './pages/ReportBuilder';
 import { CveMonitorExport } from './pages/CveMonitorExport';
 import { Audit } from './pages/Audit';
 import { Access } from './pages/Access';
@@ -50,6 +51,7 @@ function Shell({ identity, onLogout }: { identity: Identity; onLogout: () => voi
                   ? <Navigate to="/software/export" replace /> : <Empty text="You do not have access to this section" />} />
                 <Route path="/inventory" element={<Gate permission="inventory:read"><Inventory /></Gate>} />
                 <Route path="/inventory/:assetId" element={<Gate permission="inventory:read"><Inventory /></Gate>} />
+                <Route path="/reports" element={<Gate permission="inventory:read"><Gate permission="exports:read"><ReportBuilder /></Gate></Gate>} />
                 <Route path="/software/export" element={<Gate permission="exports:read"><CveMonitorExport key={location.search} /></Gate>} />
                 <Route path="/export" element={<Navigate to={{ pathname: '/software/export', search: location.search }} replace />} />
                 <Route path="/audit" element={<Gate permission="audit:read"><Audit /></Gate>} />

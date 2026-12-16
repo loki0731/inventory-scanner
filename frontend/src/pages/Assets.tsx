@@ -19,6 +19,7 @@ export function Assets({ projectName }: { projectName?: string }) {
   const canProjects = useAccess('projects:read');
   const canManage = useAccess('assets:manage');
   const canInventory = useAccess('inventory:read');
+  const canExport = useAccess('exports:read');
   const { id } = useParams();
   const [rows, setRows] = useState<Asset[]>([]);
   const [total, setTotal] = useState(0);
@@ -78,6 +79,10 @@ export function Assets({ projectName }: { projectName?: string }) {
     }
   }
 
+  const reportScope = new URLSearchParams({ source: 'assets', scope: 'current_selection', q: search.trim() });
+  if (project !== null) reportScope.set('project', project);
+  selection.selected.forEach(({ id }) => reportScope.append('asset', String(id)));
+
   return (
     <>
       <div className="page-head">
@@ -87,6 +92,9 @@ export function Assets({ projectName }: { projectName?: string }) {
         </div>
         <div className="actions">
           <button onClick={bump}>Refresh</button>
+          {canInventory && canExport && <button type="button" onClick={() => navigate('/reports?' + reportScope)}>
+            Report Builder
+          </button>}
           {canManage && projectName && <button onClick={() => setPicking(true)}>Assign existing host</button>}
           {canManage && <button className="primary" onClick={() => setModal(null)}>Add asset</button>}
         </div>

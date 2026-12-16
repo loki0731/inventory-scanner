@@ -1,6 +1,6 @@
 """Software reports with a shared ordered column selection for all formats."""
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from functools import lru_cache
 from io import BytesIO
@@ -69,6 +69,20 @@ class FleetReportSelection(ReportSelection):
 
 
 @dataclass
+class ReportStyle:
+    page_size: str = "auto"
+    orientation: str = "landscape"
+    font_size: int | None = None
+    wrap: bool = True
+    repeat_header: bool = True
+    cover: bool = False
+    auto_width: bool = False
+    auto_filter: bool = True
+    freeze_header: bool = True
+    page_numbers: bool = False
+
+
+@dataclass
 class SoftwareReport:
     title: str
     headers: list[str]
@@ -77,13 +91,52 @@ class SoftwareReport:
     sheet: str = "Software"
     sections: list["SoftwareReport"] = field(default_factory=list)
     metadata: list[tuple[str, str | int]] = field(default_factory=list)
+    style: ReportStyle = field(default_factory=ReportStyle)
+    alignments: list[str] = field(default_factory=list)
+    wraps: list[bool] = field(default_factory=list)
+    group_names: list[str] = field(default_factory=list)
+
+    def alignment(self, index):
+        return self.alignments[index] if self.alignments else "left"
+
+    def wrap(self, index):
+        return self.wraps[index] if self.wraps else self.style.wrap
+
+    def grouped_rows(self):
+        previous = None
+        from itertools import repeat
+
+        for row, name in zip(self.rows, self.group_names if self.group_names else repeat(None)):
+            if name != previous:
+                previous = name
+                yield name, None
+            yield None, row
 
 
 def _report_tables(report):
     if report.metadata:
-        yield SoftwareReport("Summary", ["Field", "Value"], [1, 3], [list(item) for item in report.metadata], "Summary")
+        yield SoftwareReport("Summary", ["Field", "Value"], [1, 3], [list(item) for item in report.metadata], "Summary", style=report.style)
     yield report
     yield from report.sections
+
+
+
+def _print_tables(report, usable_width_points):
+    """Split wide tables across pages while retaining column and row order."""
+    max_columns = max(1, int(usable_width_points // 50))
+    for table in _report_tables(report):
+        count = len(table.headers)
+        for start in range(0, count, max_columns):
+            end = min(start + max_columns, count)
+            if count <= max_columns:
+                yield table, False
+                continue
+            yield replace(
+                table, sheet=f"{table.sheet} · Columns {start + 1}–{end} of {count}",
+                headers=table.headers[start:end], widths=table.widths[start:end],
+                rows=[row[start:end] for row in table.rows], alignments=table.alignments[start:end],
+                wraps=table.wraps[start:end],
+            ), start > 0
 
 
 def _text(value: object) -> str:
@@ -179,80 +232,137 @@ def render_report(report: SoftwareReport, format: ReportFormat) -> bytes:
 
 def _write_excel(output: BytesIO, report: SoftwareReport) -> None:
     from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
 
-    book = Workbook()
-    book.properties.title = report.title
-    book.remove(book.active)
+    book = Workbook(write_only=True)
+    book.properties.title = _text(report.title)
     for report in _report_tables(report):
         sheet = book.create_sheet(report.sheet)
-        sheet.append(report.headers)
-        for cell in sheet[1]:
-            cell.font = Font(bold=True, color="FFFFFF")
-            cell.fill = PatternFill("solid", fgColor="24374A")
-            cell.alignment = Alignment(wrap_text=True, vertical="center")
-        for index, row in enumerate(report.rows, start=2):
-            for column, value in enumerate(row, start=1):
-                cell = sheet.cell(index, column)
-                if isinstance(value, str):
-                    # Write inventory names and versions as text even if they look
-                    # like spreadsheet formulas or numbers.
-                    cell.value = value
-                    cell.data_type = "s"
-                elif isinstance(value, datetime):
-                    cell.value = value.replace(tzinfo=None)
-                    cell.number_format = "yyyy-mm-dd hh:mm:ss"
-                elif isinstance(value, date):
-                    cell.value = value
-                    cell.number_format = "yyyy-mm-dd"
-                else:
-                    cell.value = value
-                cell.alignment = Alignment(wrap_text=True, vertical="top")
-        for i, width in enumerate(report.widths, start=1):
-            sheet.column_dimensions[get_column_letter(i)].width = 13 * width + 5
-        sheet.freeze_panes = "A2"
-        sheet.auto_filter.ref = sheet.dimensions
+        width = [13 * value + 5 for value in report.widths]
+        if report.style.auto_width:
+            width = [len(label) + 3 for label in report.headers]
+            for row in report.rows:
+                for index, value in enumerate(row):
+                    width[index] = max(width[index], min(80, max(map(len, _text(value).splitlines()), default=0) + 2))
+        for index, size in enumerate(width, start=1):
+            sheet.column_dimensions[get_column_letter(index)].width = min(size, 80)
+        if report.style.freeze_header:
+            sheet.freeze_panes = "A2"
+        fonts = {
+            "header": Font(bold=True, color="FFFFFF", sz=report.style.font_size),
+            "group": Font(bold=True, sz=report.style.font_size),
+            "body": Font(sz=report.style.font_size),
+        }
+        fills = {"header": PatternFill("solid", fgColor="24374A"), "group": PatternFill("solid", fgColor="EDF2F7")}
+        aligns = [Alignment(horizontal=report.alignment(i), wrap_text=report.wrap(i), vertical="top")
+                  for i in range(len(report.headers))]
+
+        def cell(value, index, mode="body"):
+            if isinstance(value, str):
+                value = _text(value)
+                if len(value.encode("utf-16-le")) // 2 > 32767:
+                    raise ValueError("A report cell exceeds the Excel limit of 32,767 characters.")
+                result = WriteOnlyCell(sheet, value)
+                result.data_type = "s"
+            else:
+                result = WriteOnlyCell(sheet, value.replace(tzinfo=None) if isinstance(value, datetime) else value)
+                if isinstance(value, date):
+                    result.number_format = "yyyy-mm-dd hh:mm:ss" if isinstance(value, datetime) else "yyyy-mm-dd"
+            result.font = fonts[mode]
+            result.alignment = aligns[index] if mode == "body" else Alignment(wrap_text=True, vertical="center")
+            if mode != "body":
+                result.fill = fills[mode]
+            return result
+
+        sheet.append([cell(label, i, "header") for i, label in enumerate(report.headers)])
+        row_number = 1
+        for group, row in report.grouped_rows():
+            row_number += 1
+            if row_number > 1_048_576:
+                raise ValueError("Report exceeds the Excel worksheet row limit, including group headings.")
+            if group is not None:
+                sheet.append([cell(group if i == 0 else None, i, "group") for i in range(len(report.headers))])
+            else:
+                sheet.append([cell(value, i) for i, value in enumerate(row)])
+        if report.style.auto_filter:
+            sheet.auto_filter.ref = f"A1:{get_column_letter(len(report.headers))}{row_number}"
     book.save(output)
 
 
 def _write_word(output: BytesIO, report: SoftwareReport) -> None:
     from docx import Document
     from docx.enum.section import WD_ORIENT
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.oxml import OxmlElement
     from docx.shared import Mm, Pt
 
     doc = Document()
     doc.core_properties.title = report.title
-    doc.styles["Normal"].font.size = Pt(9)
+    doc.styles["Normal"].font.size = Pt(report.style.font_size or 9)
     section = doc.sections[0]
-    section.orientation = WD_ORIENT.LANDSCAPE
-    wide = max(len(table.headers) for table in _report_tables(report)) > 8
-    section.page_width = Mm(420 if wide else 297)
-    section.page_height = Mm(297 if wide else 210)
+    paper = _paper(report)
+    portrait = report.style.orientation == "portrait"
+    section.orientation = WD_ORIENT.PORTRAIT if portrait else WD_ORIENT.LANDSCAPE
+    dimensions = {"A3": (297, 420), "A4": (210, 297), "Letter": (216, 279)}
+    width, height = dimensions[paper] if portrait else dimensions[paper][::-1]
+    section.page_width, section.page_height = Mm(width), Mm(height)
     section.left_margin = section.right_margin = Mm(12)
-    doc.add_heading(report.title, level=1)
-    for table_report in _report_tables(report):
+    if report.style.page_numbers:
+        footer = section.footer.paragraphs[0]
+        footer.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        footer.add_run("Page ")
+        page_field = OxmlElement("w:fldSimple")
+        from docx.oxml.ns import qn
+        page_field.set(qn("w:instr"), "PAGE")
+        footer._p.append(page_field)
+    doc.add_heading(_text(report.title), level=1)
+    if report.style.cover:
+        doc.add_page_break()
+    available = section.page_width - section.left_margin - section.right_margin
+    for table_report, continued in _print_tables(report, available / 12700):
+        if continued:
+            doc.add_page_break()
         if report.metadata or table_report is not report:
             doc.add_heading(table_report.sheet, level=2)
         if not table_report.rows:
-            doc.add_paragraph("No matching software")
+            doc.add_paragraph("No matching records")
         table = doc.add_table(rows=1, cols=len(table_report.headers))
         table.style = "Table Grid"
         table.autofit = False
-        available = section.page_width - section.left_margin - section.right_margin
+        baseline = min(12700 * 26, available / (2 * len(table_report.widths)))
+        remaining = available - baseline * len(table_report.widths)
         for column, weight in zip(table.columns, table_report.widths):
-            column.width = int(available * weight / sum(table_report.widths))
+            column.width = int(baseline + remaining * weight / sum(table_report.widths))
         header = table.rows[0]
-        header._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
-        for cell, label in zip(header.cells, table_report.headers):
-            cell.paragraphs[0].add_run(label).bold = True
-        for values in table_report.rows:
+        if report.style.repeat_header:
+            header._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+        for cell, label, column in zip(header.cells, table_report.headers, table.columns):
+            cell.width = column.width
+            cell.paragraphs[0].add_run(_text(label)).bold = True
+        for group, values in table_report.grouped_rows():
             cells = table.add_row().cells
-            for cell, value, column in zip(cells, values, table.columns):
+            if group is not None:
+                cell = cells[0].merge(cells[-1]) if len(cells) > 1 else cells[0]
+                cell.paragraphs[0].add_run(_text(group)).bold = True
+                continue
+            for index, (cell, value, column) in enumerate(zip(cells, values, table.columns)):
                 cell.width = column.width
                 cell.text = _text(value)
+                if not table_report.wrap(index):
+                    cell._tc.get_or_add_tcPr().append(OxmlElement("w:noWrap"))
+                cell.paragraphs[0].alignment = {
+                    "left": WD_ALIGN_PARAGRAPH.LEFT, "right": WD_ALIGN_PARAGRAPH.RIGHT,
+                    "center": WD_ALIGN_PARAGRAPH.CENTER,
+                }[table_report.alignment(index)]
     doc.save(output)
+
+
+def _paper(report):
+    if report.style.page_size != "auto":
+        return report.style.page_size
+    return "A3" if max(len(table.headers) for table in _report_tables(report)) > 8 else "A4"
 
 
 @lru_cache(maxsize=1)
@@ -266,39 +376,77 @@ def _load_pdf_fonts():
 
 def _write_pdf(output: BytesIO, report: SoftwareReport) -> None:
     from reportlab.lib import colors
-    from reportlab.lib.pagesizes import A3, A4, landscape
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+    from reportlab.lib.pagesizes import A3, A4, letter, landscape
     from reportlab.lib.styles import ParagraphStyle
-    from reportlab.platypus import LongTable, Paragraph, SimpleDocTemplate, Spacer, TableStyle
+    from reportlab.platypus import LongTable, PageBreak, Paragraph, SimpleDocTemplate, Spacer, TableStyle
 
     _load_pdf_fonts()
+    paper = {"A3": A3, "A4": A4, "Letter": letter}[_paper(report)]
     page = SimpleDocTemplate(
-        output, title=report.title, pagesize=landscape(A3 if max(len(table.headers) for table in _report_tables(report)) > 8 else A4),
+        output, title=report.title, pagesize=paper if report.style.orientation == "portrait" else landscape(paper),
         leftMargin=24, rightMargin=24, topMargin=24, bottomMargin=24,
     )
-    body = ParagraphStyle("ReportCell", fontName="KageRegular", fontSize=8, leading=10, splitLongWords=True)
+    size = report.style.font_size or 8
+    body = ParagraphStyle("ReportCell", fontName="KageRegular", fontSize=size, leading=size + 2, splitLongWords=True)
     heading = ParagraphStyle("ReportHeading", parent=body, fontName="KageBold", fontSize=14, leading=18)
     header = ParagraphStyle("ReportHeader", parent=body, fontName="KageBold", textColor=colors.white)
 
     def paragraph(value, style):
         return Paragraph(escape(_text(value)).replace("\n", "<br/>"), style)
 
+    def _pdf_fit(value, width, font_size, style):
+        # Reduce the font for a single physical line while preserving the value.
+        value = " ".join(_text(value).split())
+        needed = stringWidth(value, style.fontName, font_size)
+        if needed > width and width > 0:
+            font_size *= width / needed
+        single_line = ParagraphStyle("Single line", parent=style, fontSize=font_size, splitLongWords=False)
+        return paragraph(value, single_line)
+
     entries = [paragraph(report.title, heading), Spacer(1, 10)]
-    for table_report in _report_tables(report):
+    if report.style.cover:
+        entries.append(PageBreak())
+    usable = page.width - 12
+    for table_report, continued in _print_tables(report, usable):
+        if continued:
+            entries.append(PageBreak())
         if report.metadata or table_report is not report:
             entries.extend([Spacer(1, 10), paragraph(table_report.sheet, heading)])
         if not table_report.rows:
-            entries.append(paragraph("No matching software", body))
+            entries.append(paragraph("No matching records", body))
+        styles = [ParagraphStyle(f"Column {i}", parent=body, alignment={"left": 0, "center": 1, "right": 2}[table_report.alignment(i)])
+                  for i in range(len(table_report.headers))]
+        group_styles = []
+        baseline = min(26, usable / (2 * len(table_report.widths)))
+        widths = [baseline + (usable - baseline * len(table_report.widths)) * weight / sum(table_report.widths)
+                  for weight in table_report.widths]
+        padding = min(4, min(widths) * 0.12)
         data = [[paragraph(label, header) for label in table_report.headers]]
-        data.extend([paragraph(value, body) for value in row] for row in table_report.rows)
-        widths = [(page.width - 12) * weight / sum(table_report.widths) for weight in table_report.widths]
-        table = LongTable(data, colWidths=widths, repeatRows=1, splitInRow=1)
+        for group, row in table_report.grouped_rows():
+            if group is not None:
+                index = len(data)
+                group_styles.extend([("SPAN", (0, index), (-1, index)),
+                                     ("BACKGROUND", (0, index), (-1, index), colors.HexColor("#dce6f0"))])
+                data.append([paragraph(group, heading)] + [""] * (len(widths) - 1))
+            else:
+                data.append([paragraph(value, style) if table_report.wrap(i) else
+                             _pdf_fit(value, widths[i] - 2 * padding, size, style)
+                             for i, (value, style) in enumerate(zip(row, styles))])
+        table = LongTable(data, colWidths=widths, repeatRows=int(report.style.repeat_header), splitInRow=1)
         table.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#24374a")),
             ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#edf2f7")]),
             ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#cfd8e3")),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("LEFTPADDING", (0, 0), (-1, -1), 4),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            ("LEFTPADDING", (0, 0), (-1, -1), padding),
+            ("RIGHTPADDING", (0, 0), (-1, -1), padding),
+            *group_styles,
         ]))
         entries.append(table)
-    page.build(entries)
+    def footer(canvas, document):
+        if report.style.page_numbers:
+            canvas.setFont("KageRegular", 8)
+            canvas.drawRightString(document.pagesize[0] - 24, 12, f"Page {document.page}")
+
+    page.build(entries, onFirstPage=footer, onLaterPages=footer)
