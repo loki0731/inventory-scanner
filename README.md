@@ -1,30 +1,18 @@
 # Kage Inventory
 
-**Agentless, credentialed inventory for Windows and Linux.**
+Kage Inventory tracks hardware, operating systems, and installed software on Windows and Linux hosts. It uses WinRM and SSH without requiring an agent on each machine.
 
-Kage Inventory collects software, operating system, and hardware data over SSH and WinRM. Schedule scans, verify collection coverage, track software changes, and export the inventory for reporting or import into CVE Monitor.
+[Quick start](#quick-start) · [Assets](#assets-and-scan-history) · [Software inventory](#software-inventory) · [Report Builder](#report-builder) · [CVE Monitor](#cve-monitor) · [Development](#development) · [Documentation](#documentation)
 
-[Quick start](#quick-start) · [Software inventory](#software-inventory) · [CVE Monitor](#cve-monitor) · [Development](#development) · [Documentation](#documentation)
+![Dashboard with eight registered assets, seven complete inventories and one partial result](docs/screenshots/dashboard.webp)
 
-![Kage Inventory dashboard showing coverage, recent scans, and registered assets](docs/screenshots/dashboard.webp)
-
-*The screenshots use demonstration data from an isolated Kage Inventory instance.*
-
-## What you can do
-
-| Workflow | Capabilities |
-| --- | --- |
-| Collect inventory | Scan Linux over SSH and Windows over WinRM. Use on-demand and scheduled tasks, credentialed discovery, and connection checks. |
-| Verify coverage | Inspect collector and connection results. Keep the last known inventory when a host or source becomes unavailable. |
-| Find software | Search installations across projects. Browse by product, vendor, version, or asset. Create static and rule-based software groups. |
-| Track changes | Review new, removed, reappeared, and updated installations with their discovery time and source. |
-| Export | Build XLSX, DOCX, and PDF reports from the complete filtered result. Download versioned JSON for CVE Monitor. |
+*Screenshots show the current frontend in Chromium with simulated API responses. All hostnames and addresses are examples.*
 
 ## Quick start
 
-**Prerequisites** Docker with Compose, Python 3 for generating an encryption key, and connectivity from the scanner to the SSH or WinRM services you intend to inventory.
+For a new installation, use Docker with Compose and Python 3. The scanner needs access to the hosts you manage over SSH or WinRM.
 
-1. Copy the environment template and generate an encryption key.
+1. Copy the environment template and generate a credential encryption key.
 
    ```sh
    cp .env.example .env
@@ -39,30 +27,49 @@ Kage Inventory collects software, operating system, and hardware data over SSH a
    docker compose ps
    ```
 
-4. Open [Kage Inventory](http://localhost:3000) and complete the one-time administrator setup. In **Credentials**, add an SSH password, SSH private key, or WinRM password as appropriate. Register a host in **Assets** and run a scan. Follow its progress in **Scan Tasks** and review the result in **Inventory**.
+4. Open [Kage Inventory](http://localhost:3000) and complete the one-time administrator setup.
 
-Compose starts PostgreSQL, the FastAPI backend, and the React frontend served by Nginx. The backend applies Alembic migrations during startup. PostgreSQL uses a named data volume.
+## Assets and scan history
 
-| Endpoint | Local URL |
-| --- | --- |
-| Web application | <http://localhost:3000> |
-| OpenAPI UI | <http://localhost:8000/docs> |
-| API health | <http://localhost:8000/health> |
-| Database readiness | <http://localhost:8000/ready> |
+1. Add the appropriate SSH or WinRM credential in **Credentials**.
+2. Open **Assets → Add asset** to register a host. Use projects and tags to organize hosts by team, environment, or location.
+3. Run an inventory task and open **Scan Tasks**. Expand the task and the run you want to inspect. Use **Download run log** for the results of that specific run.
+
+![Assets grouped by project with platform, tags, last inventory time and status](docs/screenshots/assets.webp)
+
+When a run shows **Partial success**, check which sources completed before interpreting missing software. Kage retains previously collected information when a source becomes unavailable.
 
 ## Software inventory
 
-Open **Software Inventory → Vendors** and choose a publisher to see its installations across all accessible projects. Narrow the results with filters or switch to assets, products, or versions. Use **Software Groups** to save manual selections or rules. **Export** downloads filtered or selected rows with the columns and report sections you choose.
+Open **Software Inventory → All installations** to find a product across hosts. Search by name or version, then use **Filters** and **Columns** to narrow the table. **First inventory** tells you when Kage first recorded the installation on that asset. **Last successful inventory** tells you how recently the information was verified.
 
-![Software Inventory showing installed software, vendor, version, source, and asset](docs/screenshots/software-inventory.webp)
+![All installations with one row selected and the Export selected action visible](docs/screenshots/software-inventory.webp)
 
-From an asset's software table, **Find on all assets** opens the same product in the global registry. [Software Inventory guide](docs/software-inventory.md)
+Use **Software changes** to review additions, removals, updates, and reappearances. **Software groups** lets you maintain a manual selection or define rules for group membership.
+
+### Choose an export
+
+| What you need | Where to start |
+| --- | --- |
+| A few specific installations | Check the rows in **All installations** and choose **Export selected**. |
+| A report covering every matching row, including later pages | Open **Report Builder** and set the asset scope and filters. |
+| A versioned inventory file for CVE Monitor | Open **Software Inventory → CVE Monitor JSON**. |
+
+## Report Builder
+
+1. Choose a **Data source** and **Asset scope**. Apply filters, choose columns, and set the sort order.
+2. Under **Document settings**, choose PDF, XLSX, or DOCX. For PDF, you can adjust page orientation and include a title page or summary.
+3. Select **Refresh preview** and check the matching row count. Choose **Export PDF** to generate and download the PDF in one step. Previous downloads are available in **Export history**.
+
+![Report Builder showing PDF document settings, a five-column preview and Export PDF](docs/screenshots/report-builder.webp)
+
+**Save a reusable report.** Once the preview is ready, expand **Report templates**, enter a **Template name**, and click **Save template**. Use **Load** to apply the saved settings or **Edit** to revise them.
 
 ## CVE Monitor
 
-Open **Software Inventory → CVE Monitor JSON**, choose current inventory or a saved scan snapshot, then select **Download JSON**. Import the file into CVE Monitor. The download includes versioned software observations, operating system details, coverage, and scan metadata.
+Choose the current inventory or a saved scan snapshot. Select the assets, check the asset and software counts under **File contents**, then choose **Download JSON**. Import the file into CVE Monitor.
 
-![CVE Monitor JSON export showing selected assets and a file preview](docs/screenshots/cve-monitor-export.webp)
+![CVE Monitor JSON export with three assets selected and four software records](docs/screenshots/cve-monitor-export.webp)
 
 The [export contract](docs/cve-monitor-integration.md) covers the API, coverage semantics, and supported scopes. See the [JSON Schema](docs/schemas/inventory-export-1.0.json) and [example export](docs/examples/inventory-export-1.0.json). For automatic snapshot delivery, see [segment workers and data exchange](docs/architecture.md#segment-workers-and-data-exchange).
 
@@ -79,6 +86,8 @@ python -m pytest -q
 ```
 
 Set `TEST_DATABASE_URL` to a PostgreSQL test database whose user can create schemas to include the integration tests. See [scan jobs and test setup](docs/architecture.md#scan-jobs).
+
+Run the frontend build from the repository root.
 
 ```sh
 cd frontend
@@ -100,6 +109,7 @@ Set `INVENTORY_TEST_URL` to test an instance at an address other than `http://12
 | --- | --- |
 | [Architecture](docs/architecture.md) | Scan jobs, collection profiles, segments, workers, and delivery |
 | [Software Inventory](docs/software-inventory.md) | Catalog, groups, normalization, change history, and reports |
+| [Report Builder](docs/report-builder-phase-2.md) | Report configuration and export |
 | [CVE Monitor export contract](docs/cve-monitor-integration.md) | Download scopes, endpoints, JSON fields, and coverage |
 | [Importer requirements](docs/cve-monitor-tz.md) | Validation, idempotency, and historical snapshots |
 | [Inventory data formats](docs/inventory-schema.md) | Scan snapshots and the versioned export schema |

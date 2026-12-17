@@ -95,9 +95,9 @@ export async function downloadInventory(selection: ExportSelection) {
   await saveDownload(response, 'inventory.json');
 }
 
-export async function downloadTaskLog(taskId: number, runId?: number) {
-  const path = runId === undefined ? `/scan-tasks/${taskId}/log.txt` : `/scan-tasks/${taskId}/runs/${runId}/log.txt`;
-  await saveDownload(await request(path), `scan-task-${taskId}.txt`);
+export async function downloadRunLog(taskId: number, runId: number) {
+  const path = `/scan-tasks/${taskId}/runs/${runId}/log.txt`;
+  await saveDownload(await request(path), `scan-task-${taskId}-run-${runId}.txt`);
 }
 
 
@@ -115,4 +115,11 @@ export async function downloadRegistryReport(selection: { format: SoftwareReport
 export async function downloadReportFile(id: number, format: string) {
   const response = await request('/exports/reports/exports/' + id + '/file');
   await saveDownload(response, 'inventory_report.' + format);
+}
+
+export async function downloadReportPdf(configuration: string) {
+  const response = await request('/exports/reports/download', {
+    method: 'POST', body: configuration,
+  });
+  await saveDownload(response, 'inventory_report.pdf');
 }

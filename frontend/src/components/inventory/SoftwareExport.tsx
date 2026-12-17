@@ -14,19 +14,17 @@ const COLUMNS = [
   ['observations', 'Source observations'],
   ['field_sources', 'Field provenance'],
   ['package', 'Package identifier'],
-  ['installation_date', 'Installed on'],
-  ['installed_size_bytes', 'Size (bytes)'],
-  ['first_seen', 'First seen'],
-  ['last_seen', 'Last seen'],
+  ['first_seen', 'First inventory'],
   ['status', 'Observation status'],
 ] as const;
 const HOST_COLUMNS = [
   ['asset_hostname', 'Asset'],
   ['asset_ip', 'IP address'],
   ['asset_segment', 'Network segment'],
+  ['last_seen', 'Last seen'],
 ] as const;
 const LABELS = new Map<string, string>([...HOST_COLUMNS, ...COLUMNS]);
-const DEFAULT_COLUMNS = ['name', 'version', 'vendor', 'architecture', 'sources', 'installation_date', 'last_seen'];
+const DEFAULT_COLUMNS = ['name', 'version', 'vendor', 'architecture', 'sources', 'first_seen'];
 type Preview = { columns: string[]; rows: (string | number | null)[][]; total: number; assets?: number };
 
 export function SoftwareExport({ assetId, hostname, initialGroup = 'applications', onClose }: {
@@ -43,7 +41,7 @@ export function SoftwareExport({ assetId, hostname, initialGroup = 'applications
   const [group, setGroup] = useState<SoftwareReportGroup>(initialGroup);
   const [includeStale, setIncludeStale] = useState(true);
   const [byFormat, setByFormat] = useState<Record<SoftwareReportFormat, string[]>>(() => {
-    const defaults = fleet ? ['asset_hostname', 'asset_ip', ...DEFAULT_COLUMNS] : DEFAULT_COLUMNS;
+    const defaults = fleet ? ['asset_hostname', 'asset_ip', ...DEFAULT_COLUMNS, 'last_seen'] : DEFAULT_COLUMNS;
     return { xlsx: defaults, docx: defaults, pdf: defaults };
   });
   const columns = byFormat[format];

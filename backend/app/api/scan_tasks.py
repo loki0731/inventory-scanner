@@ -3,7 +3,7 @@ from ipaddress import ip_address
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field, IPvAnyAddress, StringConstraints
 from sqlalchemy import case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -340,36 +340,6 @@ async def download_log(task_id: int, run_id: int, db: Annotated[AsyncSession, De
             "Cache-Control": "no-store",
         },
     )
-
-
-@router.get("/{task_id}/log.txt", dependencies=[Depends(require_permission("scans:read"))])
-async def download_task_log(task_id: int, db: Annotated[AsyncSession, Depends(get_session)]):
-    task = await task_or_404(db, task_id)
-    title = " ".join(task.name.split())
-    last_id = await db.scalar(select(func.max(ScanTaskRun.id)).where(ScanTaskRun.task_id == task_id))
-    engine = db.bind
-
-    async def stream():
-        yield f"Inventory Scanner  |  Task #{task_id}  |  All runs\n{title}\n\n"
-        if last_id is None:
-            yield "No runs.\n"
-            return
-        after = 0
-        while after < last_id:
-            async with AsyncSession(bind=engine) as session:
-                run_id = await session.scalar(select(ScanTaskRun.id).where(
-                    ScanTaskRun.task_id == task_id, ScanTaskRun.id > after, ScanTaskRun.id <= last_id,
-                ).order_by(ScanTaskRun.id).limit(1))
-                if run_id is None:
-                    return
-                details = await run_details(session, task_id, run_id)
-            yield render_log(details) + "\n"
-            after = run_id
-
-    return StreamingResponse(stream(), media_type="text/plain", headers={
-        "Content-Disposition": f'attachment; filename="scan-task-{task_id}-all-runs.txt"',
-        "Cache-Control": "no-store",
-    })
 
 
 def render_log(run: dict) -> str:

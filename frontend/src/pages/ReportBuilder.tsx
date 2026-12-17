@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { api, downloadReportFile, SoftwareReportFormat } from '../api/client';
+import { api, downloadReportFile, downloadReportPdf, SoftwareReportFormat } from '../api/client';
 import { Loader } from '../components/common/Loader';
 import { Pagination } from '../components/common/Pagination';
 import { ExportEntry, isExportActive, ReportWorkspace, reportExportsKey } from '../components/inventory/ReportWorkspace';
@@ -14,7 +14,7 @@ import {
 const documentDefaults: DocumentOptions = {
   page_size: 'auto', orientation: 'landscape', font_size: 9, auto_width: false, wrap: true,
   include_row_numbers: false, repeat_table_header: true, cover_page: true,
-  include_summary: true, include_filters: true, include_date: true, include_scope: true,
+  include_summary: true, include_filters: false, include_date: false, include_scope: true,
   freeze_header: true, auto_filter: true, page_numbers: true,
 };
 
@@ -219,6 +219,12 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
   async function download() {
     setExporting(true); setExportError(''); setJobId(undefined);
     try {
+      if (format === 'pdf') {
+        await downloadReportPdf(serialized);
+        setExporting(false);
+        void queryClient.invalidateQueries({ queryKey: reportExportsKey });
+        return;
+      }
       const job = await api<{ id: number }>(REPORT_API + '/exports', { method: 'POST', body: serialized });
       setJobId(job.id);
       await queryClient.invalidateQueries({ queryKey: reportExportsKey });
@@ -230,7 +236,7 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
 
   const optionToggles: [keyof DocumentOptions, string][] = [
     ['wrap', 'Wrap text'], ['include_row_numbers', 'Number rows'], ['include_summary', 'Include summary'],
-    ['include_filters', 'Include filters'], ['include_date', 'Include generation date'], ['include_scope', 'Include asset scope'],
+    ['include_scope', 'Include asset scope'],
     ...(format === 'xlsx' ? [['freeze_header', 'Freeze header'], ['auto_filter', 'Enable autofilter'], ['auto_width', 'Fit column widths']]
       : [['repeat_table_header', 'Repeat table header'], ['cover_page', 'Include title page'], ['page_numbers', 'Number pages']]) as [keyof DocumentOptions, string][],
   ];
@@ -240,16 +246,16 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
       latest={latestExport} exporting={exporting} />
     <div className="report-builder-grid">
       <div className="report-settings panel">
-        <details open><summary>Report settings</summary><div className="report-fields">
+        <details><summary>Report settings</summary><div className="report-fields">
           <label>Report title <input value={title} maxLength={200} onChange={(event) => setTitle(event.target.value)} /></label>
           <label>File name <input value={filename} maxLength={100} onChange={(event) => setFilename(event.target.value)} placeholder="Generated automatically" /></label>
         </div></details>
-        <details open><summary>Data source</summary><div className="report-fields">
+        <details><summary>Data source</summary><div className="report-fields">
           <label>Source <select value={source} onChange={(event) => changeSource(event.target.value)}>
             {Object.entries(metadata.sources).map(([id, value]) => <option key={id} value={id}>{value.label}</option>)}
           </select></label>
         </div></details>
-        {!auditSource && <details open><summary>Asset scope</summary><div className="report-fields">
+        {!auditSource && <details><summary>Asset scope</summary><div className="report-fields">
           <label>Include <select value={scopeType} onChange={(event) => { setScopeType(event.target.value); setScopeChoices([]); }}>
             {Object.entries(scopeLabels).filter(([id]) => id !== 'current_selection' || currentScope).map(([id, label]) =>
               <option value={id} key={id}>{label}</option>)}
@@ -295,7 +301,7 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
           <ReportColumns key={source + layout} fields={fields} ids={activeLayout.columns}
             columns={columns} onChange={setColumns} defaults={activeLayout.default_columns} />
         </div></details>
-        <details open><summary>Table layout</summary><div className="report-fields">
+        <details><summary>Table layout</summary><div className="report-fields">
           <label>Rows <select value={layout} onChange={(event) => changeLayout(source, event.target.value)}>
             {Object.keys(activeSource.layouts).map((id) => <option key={id} value={id}>{layouts[id]}</option>)}
           </select></label>
@@ -371,7 +377,7 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
         {(previewError || exportError) && <div className="alert error" role="alert">{exportError || previewError}</div>}
         {format !== 'xlsx' && widthCount > 12 && <p className="report-preview-message muted">Wide table ({widthCount} columns). Columns may continue on later pages. Landscape A3 fits more columns per page.</p>}
         {preview && preview.statistics.rows >= 5000 && <p className="report-preview-message muted">
-          Large result set ({preview.statistics.rows.toLocaleString()} rows). Follow generation in Export history.
+          Large result set ({preview.statistics.rows.toLocaleString()} rows). Generation may take longer.
         </p>}
         {preview && <>
           <div className="report-preview-stats">{Object.entries(preview.statistics).filter(([key]) => !auditSource || key === "rows").map(([key, count]) =>

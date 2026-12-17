@@ -3,22 +3,18 @@ from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 
-COVER_LOGO = Path(__file__).resolve().parents[1] / "assets" / "cyber5logo.png"
-COVER_TITLE_COLOR = "281124"
+COVER_LOGO = Path(__file__).resolve().parents[3] / "frontend" / "src" / "assets" / "cyber5logo.png"
+COVER_TITLE_COLOR = "361429"
+TABLE_HEADER_COLOR = "64103F"
 
 
 @lru_cache(maxsize=1)
 def cover_background() -> bytes:
-    from PIL import Image, ImageDraw, ImageOps
+    from PIL import Image, ImageOps
 
     width, height = 640, 960
     gradient = Image.linear_gradient("L").resize((width, height))
-    background = ImageOps.colorize(gradient, "#FCF8FC", "#F2E0ED")
-    draw = ImageDraw.Draw(background)
-    draw.rectangle((0, height - 19, width, height), fill="#290C2A")
-    draw.polygon(((width * 0.70, height), (width * 0.74, height - 19),
-                  (width, height - 19), (width, height)), fill="#CF0048")
-
+    background = ImageOps.colorize(gradient, "#E5D9FA", "#EFA9CC", mid="#FFF9FC")
     content = BytesIO()
     background.save(content, "PNG", optimize=True)
     return content.getvalue()

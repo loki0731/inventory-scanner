@@ -196,7 +196,7 @@ export function ColumnOptions({ available, columns, onChange }: {
 export function RegistryExport({ selection, onClose }: { selection: Selection; onClose: () => void }) {
   const [format, setFormat] = useState<SoftwareReportFormat>('xlsx');
   const [view, setView] = useState(selection.view);
-  const [scope, setScope] = useState('filtered');
+  const scope = 'selected';
   const options = (mode: View) => ['number', ...allColumns[mode].filter((key) => key !== 'groups')];
   const initial = (mode: View) => mode === 'installations'
     ? ['number', 'ip', 'hostname', 'os', 'project', 'vendor', 'name', 'version', 'last_successful_inventory']
@@ -218,10 +218,7 @@ export function RegistryExport({ selection, onClose }: { selection: Selection; o
         <label>Format <select value={format} onChange={(e) => setFormat(e.target.value as SoftwareReportFormat)}>
           <option value="xlsx">Excel (.xlsx)</option><option value="docx">Word (.docx)</option><option value="pdf">PDF (.pdf)</option>
         </select></label>
-        <label>Scope <select value={scope} onChange={(e) => setScope(e.target.value)}>
-          <option value="filtered">All filtered results</option><option value="all">All assets</option>
-          {!!selection.selected?.length && <option value="selected">Selected records ({selection.selected.length})</option>}
-        </select></label>
+        <span>Selected records ({selection.selected?.length})</span>
         <label>Main table <select value={view} onChange={(e) => { const mode = e.target.value as View; setView(mode); setColumns(initial(mode)); }}>
           {(selection.view === 'changes' ? ['changes'] as View[] : ['installations', 'assets', 'products', 'versions', 'vendors'] as View[])
             .map((mode) => <option value={mode} key={mode}>{viewLabels[mode]}</option>)}

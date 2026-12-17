@@ -89,8 +89,6 @@ export function ReportWorkspace({ configuration, ready, onLoad, latest, exportin
       <span>{latest.title} · {latest.format.toUpperCase()} · {latest.status}
         {latest.rows != null && isExportActive(latest.status) && ` · ${latest.processed_rows.toLocaleString()} / ${latest.rows.toLocaleString()} rows`}
         {latest.error && ' · ' + latest.error}</span>
-      {latest.download_available && !exporting && <button type="button" disabled={busy}
-        onClick={() => void perform(() => downloadReportFile(latest.id, latest.format))}>Download report</button>}
     </div>}
     {(error || templates.error || exports.error) && <div className="alert error" role="alert">{error || templates.error?.message || exports.error?.message}</div>}
     {message && <p className="report-preview-message" role="status">{message}</p>}

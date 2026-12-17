@@ -15,16 +15,16 @@ export function useAccess(permission: string) {
 }
 
 export const sections = [
-  { path: '/dashboard', title: 'Dashboard', icon: '⌂', permission: 'dashboard:read' },
-  { path: '/assets', title: 'Assets', icon: '▣', permission: 'assets:read' },
-  { path: '/projects', title: 'Projects', icon: '◇', permission: 'projects:read' },
-  { path: '/credentials', title: 'Credentials', icon: '◆', permission: 'credentials:read' },
-  { path: '/scans', title: 'Scan Tasks', icon: '◷', permission: 'scans:read' },
-  { path: '/inventory', title: 'Inventory', icon: '☷', permission: 'inventory:read' },
-  { path: '/software', title: 'Software Inventory', icon: '▤', permission: 'inventory:read' },
-  { path: '/reports', title: 'Report Builder', icon: '▤', permission: 'exports:read' },
-  { path: '/audit', title: 'Audit Log', icon: '≡', permission: 'audit:read' },
-  { path: '/access', title: 'Access management', icon: '⚿', permission: 'access:manage' },
+  { path: '/dashboard', title: 'Dashboard', icon: 'dashboard.png', permission: 'dashboard:read' },
+  { path: '/assets', title: 'Assets', icon: 'assets.png', permission: 'assets:read' },
+  { path: '/projects', title: 'Projects', icon: 'projects.png', permission: 'projects:read' },
+  { path: '/credentials', title: 'Credentials', icon: 'credentials.png', permission: 'credentials:read' },
+  { path: '/scans', title: 'Scan Tasks', icon: 'scan-tasks.png', permission: 'scans:read' },
+  { path: '/inventory', title: 'Inventory', icon: 'inventory.png', permission: 'inventory:read' },
+  { path: '/software', title: 'Software Inventory', icon: 'software-inventory.png', permission: 'inventory:read' },
+  { path: '/reports', title: 'Report Builder', icon: 'report-builder.png', permission: 'exports:read' },
+  { path: '/audit', title: 'Audit Log', icon: 'audit-log.png', permission: 'audit:read' },
+  { path: '/access', title: 'Access management', icon: 'access-management.png', permission: 'access:manage' },
 ] as const;
 
 export function sectionDestination(identity: Identity | null, section: typeof sections[number]) {

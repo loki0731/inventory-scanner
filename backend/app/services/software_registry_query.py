@@ -345,7 +345,7 @@ async def asset_software_links(db, asset_id):
     base = filtered_rows(Selection(asset_id=asset_id))
     c = base.c
     selected = (c.product_id, c.base_name, c.base_vendor, c.original_name, c.name, c.vendor,
-                c.version, c.architecture, c.last_successful_inventory)
+                c.version, c.architecture, c.first_seen, c.last_successful_inventory)
     predicates = [membership(c, group["definition"]).label(str(group["id"])) for group in definitions]
     rows = (await db.execute(select(*selected, *predicates))).mappings()
     return [{**{column.name: row[column.name] for column in selected},

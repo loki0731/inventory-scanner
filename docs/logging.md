@@ -64,7 +64,7 @@ User deletion and dedicated asset import or bulk-edit workflows have no current 
 
 The task history includes active, completed and failed runs. Each target shows the result, timing, a safe failure reason and available diagnostics. The inventory views still show actual inventory results. A failed scan leaves the previous inventory observations available.
 
-Protected TXT routes remain available at `/api/v1/scans/log.txt`, `/api/v1/scan-tasks/{task_id}/log.txt`, and `/api/v1/scan-tasks/{task_id}/runs/{run_id}/log.txt`. Target events also appear in task run details.
+Protected TXT routes remain available at `/api/v1/scans/log.txt` and `/api/v1/scan-tasks/{task_id}/runs/{run_id}/log.txt`. Target events also appear in task run details.
 
 Example diagnostic stage:
 

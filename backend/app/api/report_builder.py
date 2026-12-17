@@ -39,11 +39,11 @@ async def report_fields(principal: Principal = Depends(current_principal)):
     return {
         "sources": {key: {"label": label, "layouts": {
             layout: {"columns": [field_id for field_id, field in FIELDS.items()
-                                if available_column(key, layout, field_id, field)],
+                                if field_id != "asset.last_seen" and available_column(key, layout, field_id, field)],
                      "default_columns": DEFAULTS.get(key, DEFAULTS.get(layout, []))}
             for layout in layouts
         }, "filters": [field_id for field_id, field in FIELDS.items()
-                        if field.filter_domain in filter_domains(key)
+                        if field_id != "asset.last_seen" and field.filter_domain in filter_domains(key)
                         and not (key == "software_changes" and field.filter_domain == "software" and
                                  field.key in {"path", "installed_on", "status", "is_present", "freshness", "first_seen", "last_seen"})]}
                     for key, (label, layouts) in SOURCES.items() if key != "audit_log" or principal.allows("audit:read")},

@@ -520,9 +520,7 @@ async def test_named_scan_task_edit_rerun_and_report(postgres, monkeypatch, all_
         assert "COMMAND_TIMEOUT" in individual_log.text
         assert (await client.get(task_path + "/runs")).json()["total"] == 2
 
-        combined = await client.get(task_path + "/log.txt")
-        assert combined.status_code == 200
-        assert "Office inventory" in combined.text and "Office retry" in combined.text
+        assert (await client.get(task_path + "/log.txt")).status_code == 404
 
         listing = (await client.get(base)).json()
         assert listing["items"][0]["latest_run"]["id"] == second.json()["id"]

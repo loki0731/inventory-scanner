@@ -251,7 +251,6 @@ export function SoftwareInventory() {
             <button type="button" onClick={() => setEditor({ group, copy: true })}>Copy</button>
             <button type="button" onClick={() => setDeleteGroup(group)}>Delete</button>
           </>}
-          {canExport && groupInfo && <button type="button" onClick={() => setExportOpen(true)}>Export</button>}
         </div>}
         {groupInfo && group && <>
           {detail === 'overview' && <>
@@ -275,7 +274,7 @@ export function SoftwareInventory() {
           {shownView && <>
             <button type="button" aria-expanded={filterOpen} onClick={() => { setDraftRules(rules); setDraftRemoved(!selection.active_only); setFilterOpen(true); }}>Filters{rules.length ? ' (' + rules.length + ')' : ''}</button>
             <button type="button" aria-expanded={columnsOpen} onClick={() => setColumnsOpen(true)}>Columns</button>
-            {canExport && <button type="button" className="btn-primary" onClick={() => setExportOpen(true)}>Export</button>}
+            {canExport && selected.size > 0 && <button type="button" className="btn-primary" onClick={() => setExportOpen(true)}>Export selected</button>}
           </>}
           {groupMode && canManage && <button type="button" className="btn-primary" onClick={() => setEditor({})}>Create group</button>}
         </form>}

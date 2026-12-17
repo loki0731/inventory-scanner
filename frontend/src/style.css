@@ -47,17 +47,22 @@ code,.tabs em,.page-head h2 em{font-family:'Share Tech Mono',ui-monospace,monosp
 /* Sidebar */
 .sidebar{position:fixed;inset:0 auto 0 0;width:252px;background:var(--bg-elevated);color:var(--text-muted);padding:22px 16px;display:flex;flex-direction:column;z-index:10;border-right:1px solid var(--border)}
 .brand{display:flex;align-items:center;gap:11px;padding:6px 10px 26px;border-bottom:1px solid var(--border-soft);margin-bottom:10px}
-.brand strong{display:block;color:var(--text);font-size:15px;letter-spacing:.05em;text-transform:uppercase}
+.brand strong{display:block;color:var(--text);font-size:14px;letter-spacing:.02em;text-transform:uppercase}
 .brand span{display:block;color:var(--text-faint);font-size:11px;margin-top:3px;font-family:'Share Tech Mono',monospace}
-.brand-mark{width:42px;height:42px;display:grid;place-items:center;background:var(--accent);color:var(--accent-ink);font-weight:800;font-family:'Share Tech Mono',monospace;border-radius:10px}
-.brand-mark.small{width:34px;height:34px;font-size:12px}
+.sidebar .brand-mark,.sidebar .nav-icon{display:block;object-fit:contain;flex:none;transition:filter var(--motion)}
+.sidebar .brand-mark{width:44px;height:44px}
+.sidebar .nav-icon{width:28px;height:28px;mix-blend-mode:screen}
+.sidebar .nav-active .nav-icon{--icon-brightness:1.16;filter:brightness(var(--icon-brightness))}
+.sidebar .brand:hover .brand-mark,.sidebar nav a:is(:hover,:focus-visible) .nav-icon{
+  filter:brightness(var(--icon-brightness,1)) drop-shadow(0 0 5px color-mix(in srgb,var(--accent) 55%,transparent))
+}
 
 nav{display:flex;flex-direction:column;gap:3px}
 nav a{border:1px solid transparent;background:transparent;color:var(--text-muted);text-align:left;padding:12px 13px;display:flex;align-items:center;gap:12px;font-weight:600;text-decoration:none;text-transform:uppercase;font-size:13px;letter-spacing:.03em}
-nav a .nav-icon{width:20px;text-align:center;color:var(--text-muted);font-family:'Share Tech Mono',monospace}
+.sidebar nav a{padding-block:8px;isolation:isolate}
+.sidebar nav a:not(.nav-active):not(:hover){background:var(--bg-elevated)}
 nav a:hover{background:var(--panel-alt);color:var(--text);border-color:var(--border)}
 nav a.nav-active{background:var(--accent-soft);color:var(--accent-soft-text);border-color:var(--border);border-left:3px solid var(--accent)}
-nav a.nav-active .nav-icon{color:var(--accent)}
 
 .sidebar-bottom{margin-top:auto}
 .secure{font-size:11px;color:var(--text-faint);padding:12px 13px;border-top:1px solid var(--border-soft);font-family:'Share Tech Mono',monospace;text-transform:uppercase}
@@ -328,9 +333,7 @@ code{font-family:'Share Tech Mono',ui-monospace,monospace;font-size:11px}
   .sidebar{width:70px;padding:16px 9px}
   .brand{justify-content:center;padding:5px 0 25px}
   .brand>div:last-child,.sidebar .nav-label{display:none}
-  .brand .small{width:38px;height:38px}
-  .sidebar nav a{justify-content:center;padding:11px}
-  .sidebar nav a .nav-icon{margin:0}
+  .sidebar nav a{justify-content:center;padding:8px 0}
   .sidebar-bottom .secure{font-size:0;text-align:center}
   .logout{font-size:16px}
   .main{margin-left:70px;width:calc(100% - 70px);padding:22px 18px}
@@ -363,7 +366,6 @@ button:disabled{opacity:.56;cursor:not-allowed}
 .sidebar{overflow-y:auto}
 .sidebar nav a{font-size:13px;text-transform:none;letter-spacing:0;line-height:1.35;color:var(--text-muted)}
 .sidebar nav a.nav-active{color:var(--accent-soft-text)}
-.sidebar .nav-icon{font-size:18px;flex:0 0 20px}
 .brand span,.secure,.muted,.inventory-summary span,.status-never-scanned{color:var(--text-muted)}
 .topbar{border-color:var(--surface-divider)}
 .page-head{margin:16px 0 24px}
@@ -613,3 +615,9 @@ tbody tr{transition:background-color var(--motion)}
 .report-workspace { margin-bottom: 12px; }
 .report-workspace > details > summary { cursor: pointer; font-weight: 650; padding: 8px 14px; }
 .report-available-fields summary { cursor: pointer; font-weight: 650; }
+
+.run-entry{border-top:1px solid var(--surface-divider);padding:8px 14px}
+.run-header,.run-toggle{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.run-header .run-toggle{flex:1 1 420px;justify-content:flex-start;background:transparent;border-color:transparent;text-align:left;padding:8px}
+.run-header .run-toggle:hover,.run-header .run-toggle[aria-expanded=true]{background:var(--panel-alt);border-color:var(--border)}
+.run-toggle .asset-labels{display:flex;flex-wrap:wrap;gap:6px}

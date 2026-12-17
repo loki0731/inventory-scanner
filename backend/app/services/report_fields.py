@@ -259,8 +259,8 @@ class Options(Config):
     repeat_table_header: bool = True
     cover_page: bool = True
     include_summary: bool = True
-    include_filters: bool = True
-    include_date: bool = True
+    include_filters: bool = False
+    include_date: bool = False
     include_scope: bool = True
     auto_filter: bool = True
     freeze_header: bool = True

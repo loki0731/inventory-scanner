@@ -25,7 +25,7 @@ export const labels: Record<string, string> = {
   original_name: 'Original software name', vendor: 'Vendor', original_vendor: 'Original publisher',
   version: 'Version', original_version: 'Original version', architecture: 'Architecture',
   path: 'Installation path', installation_date: 'Installation date', package_manager: 'Package manager',
-  sources: 'Inventory source', first_seen: 'First seen', last_seen: 'Last seen',
+  sources: 'Inventory source', first_seen: 'First inventory', last_seen: 'Last seen',
   last_successful_inventory: 'Last successful inventory', status: 'Installation status', freshness: 'Freshness',
   assets: 'Assets', products: 'Products', vendors: 'Vendors', versions: 'Versions', installations: 'Installations',
   projects: 'Projects', event_type: 'Event', detected_at: 'Detected', old_value: 'Before', new_value: 'After',
@@ -34,7 +34,7 @@ export const labels: Record<string, string> = {
 };
 
 export const defaultColumns: Record<View, string[]> = {
-  installations: ['name', 'version', 'vendor', 'hostname', 'ip', 'project', 'sources', 'status', 'last_successful_inventory'],
+  installations: ['name', 'version', 'vendor', 'hostname', 'ip', 'project', 'sources', 'status', 'first_seen', 'last_successful_inventory'],
   assets: ['hostname', 'ip', 'os', 'project', 'installations', 'products', 'last_successful_inventory'],
   products: ['name', 'vendor', 'versions', 'installations', 'assets', 'projects', 'architectures', 'groups', 'last_seen'],
   vendors: ['vendor', 'products', 'installations', 'assets', 'versions', 'last_seen'],
@@ -45,7 +45,7 @@ export const allColumns: Record<View, string[]> = {
   ...defaultColumns,
   installations: [...defaultColumns.installations, 'fqdn', 'os', 'segment', 'asset_group', 'original_name',
     'original_vendor', 'original_version', 'architecture', 'path', 'installation_date', 'package_manager',
-    'first_seen', 'last_seen', 'freshness'],
+    'last_seen', 'freshness'],
   assets: [...defaultColumns.assets, 'fqdn', 'segment'],
   products: [...defaultColumns.products, 'original_names', 'first_seen'],
   changes: [...defaultColumns.changes, 'ip', 'os', 'project', 'architecture', 'version', 'scan_id'],

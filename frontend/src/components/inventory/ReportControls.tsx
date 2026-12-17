@@ -149,7 +149,7 @@ export function ReportColumns({ fields, ids, defaults, columns, onChange }: {
         {Object.keys(categories).filter((category) => available.some((id) => fields[id].category === category)).map((category) => {
           const matching = available.filter((id) => fields[id].category === category);
           const all = ids.filter((id) => fields[id].category === category && !columns.some((column) => column.field === id));
-          return <details key={category} open>
+          return <details key={category}>
             <summary>{categories[category]}</summary>
             <div>
             <button type="button" onClick={() => onChange([...columns, ...all.map((field) => ({ field }))])}>Add category</button>

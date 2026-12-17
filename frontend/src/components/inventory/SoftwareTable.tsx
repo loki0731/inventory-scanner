@@ -14,7 +14,7 @@ import { InventoryTable } from './InventoryTable';
 const PAGE = 25;
 type SoftwareLink = {
   product_id: string; base_name: string; original_name?: string; name: string;
-  version?: string; architecture?: string; last_successful_inventory?: string;
+  version?: string; architecture?: string; first_seen?: string; last_successful_inventory?: string;
   groups: { id: number; name: string; color: string }[];
 };
 
@@ -87,7 +87,7 @@ export function SoftwareTable({ software, empty, assetId }: { software: Software
         <option value="">All sources</option>{sources.map((item) => <option key={item}>{item}</option>)}
       </select>
     </div>
-    <InventoryTable headers={[heading('name', 'Software / package'), 'Installed version', heading('vendor', 'Vendor'), 'Source', 'Arch', 'Installed on', 'Size', 'Last seen']}
+    <InventoryTable headers={[heading('name', 'Software / package'), 'Installed version', heading('vendor', 'Vendor'), 'Source', 'Arch', 'First inventory', 'Last successful inventory']}
       rows={filtered.slice(offset, offset + PAGE).map((item) => {
         const registry = linkFor(item);
         return [
@@ -99,7 +99,6 @@ export function SoftwareTable({ software, empty, assetId }: { software: Software
               <Link key={group.id} to={'/software?group=' + group.id + '&detail=overview'}>
                 <span className="registry-dot" style={{ backgroundColor: group.color }} />{group.name}
               </Link>)}</span>}
-            {registry?.last_successful_inventory && <span>Last successful inventory · {fmt(registry.last_successful_inventory)}</span>}
             {item.other_software_reason && <span>{item.other_software_reason}</span>}
             {item.ecosystem !== 'windows' && (item.purl || item.source_package || item.package_source) &&
               <span>{item.purl || item.source_package || item.package_source}</span>}
@@ -108,9 +107,8 @@ export function SoftwareTable({ software, empty, assetId }: { software: Software
           !item.version || ['unknown', 'installed'].includes(item.version.toLowerCase()) ? <span className="muted">Version unavailable</span> : <>
             <code>{item.version}</code>{item.version_upstream && item.version_upstream !== item.version && <small className="cell-meta">Upstream {item.version_upstream}</small>}
           </>,
-          item.vendor, <ObservationSources item={item} sources={sourcesFor(item)} />, item.architecture, item.installation_date,
-          item.installed_size_bytes != null ? (item.installed_size_bytes / (1024 ** 2)).toLocaleString(undefined, { maximumFractionDigits: 2 }) + ' MiB' : null,
-          fmt(item.last_seen),
+          item.vendor, <ObservationSources item={item} sources={sourcesFor(item)} />, item.architecture,
+          fmt(registry?.first_seen ?? item.first_seen), fmt(registry?.last_successful_inventory),
         ];
       })}
       empty={software.length ? "No matching software" : empty || "No software recorded"} />

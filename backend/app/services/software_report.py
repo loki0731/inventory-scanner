@@ -11,7 +11,7 @@ from xml.sax.saxutils import escape
 
 from pydantic import BaseModel, Field, field_validator
 
-from app.services.report_cover import COVER_LOGO, COVER_TITLE_COLOR, add_word_cover, cover_background, cover_title, logo_width
+from app.services.report_cover import COVER_LOGO, COVER_TITLE_COLOR, TABLE_HEADER_COLOR, add_word_cover, cover_background, cover_title, logo_width
 
 ReportFormat = Literal["xlsx", "docx", "pdf"]
 ReportColumn = Literal[
@@ -34,7 +34,7 @@ COLUMNS: dict[ReportColumn, tuple[str, float]] = {
     "package": ("Package identifier", 2.0),
     "installation_date": ("Installed on", 1.0),
     "installed_size_bytes": ("Size (bytes)", 1.0),
-    "first_seen": ("First seen", 1.45),
+    "first_seen": ("First inventory", 1.45),
     "last_seen": ("Last seen", 1.45),
     "status": ("Observation status", 1.1),
 }
@@ -82,6 +82,7 @@ class ReportStyle:
     auto_filter: bool = True
     freeze_header: bool = True
     page_numbers: bool = False
+    include_summary: bool = True
 
 
 @dataclass
@@ -117,7 +118,8 @@ class SoftwareReport:
 
 def _report_tables(report):
     if report.metadata:
-        yield SoftwareReport("Summary", ["Field", "Value"], [1, 3], [list(item) for item in report.metadata], "Summary", style=report.style)
+        label = "Summary" if report.style.include_summary else "Report details"
+        yield SoftwareReport(label, ["Field", "Value"], [1, 3], [list(item) for item in report.metadata], label, style=report.style)
     yield report
     yield from report.sections
 
@@ -257,7 +259,7 @@ def _write_excel(output: BytesIO, report: SoftwareReport) -> None:
             "group": Font(bold=True, sz=report.style.font_size),
             "body": Font(sz=report.style.font_size),
         }
-        fills = {"header": PatternFill("solid", fgColor="24374A"), "group": PatternFill("solid", fgColor="EDF2F7")}
+        fills = {"header": PatternFill("solid", fgColor=TABLE_HEADER_COLOR), "group": PatternFill("solid", fgColor="F7EDF4")}
         aligns = [Alignment(horizontal=report.alignment(i), wrap_text=report.wrap(i), vertical="top")
                   for i in range(len(report.headers))]
 
@@ -299,7 +301,7 @@ def _write_word(output: BytesIO, report: SoftwareReport) -> None:
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
-    from docx.shared import Mm, Pt
+    from docx.shared import Mm, Pt, RGBColor
 
     doc = Document()
     doc.core_properties.title = report.title
@@ -313,14 +315,12 @@ def _write_word(output: BytesIO, report: SoftwareReport) -> None:
     section.page_width, section.page_height = Mm(width), Mm(height)
     section.left_margin = section.right_margin = Mm(12)
     if report.style.page_numbers:
-        footers = (section.footer, section.first_page_footer) if report.style.cover else (section.footer,)
-        for footer in footers:
-            paragraph = footer.paragraphs[0]
-            paragraph.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-            paragraph.add_run("Page ")
-            page_field = OxmlElement("w:fldSimple")
-            page_field.set(qn("w:instr"), "PAGE")
-            paragraph._p.append(page_field)
+        section.different_first_page_header_footer = True
+        paragraph = section.footer.paragraphs[0]
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        page_field = OxmlElement("w:fldSimple")
+        page_field.set(qn("w:instr"), "PAGE")
+        paragraph._p.append(page_field)
     if report.style.cover:
         add_word_cover(doc, section, _text(report.title))
         doc.add_page_break()
@@ -346,7 +346,12 @@ def _write_word(output: BytesIO, report: SoftwareReport) -> None:
             header._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
         for cell, label, column in zip(header.cells, table_report.headers, table.columns):
             cell.width = column.width
-            cell.paragraphs[0].add_run(_text(label)).bold = True
+            shading = OxmlElement("w:shd")
+            shading.set(qn("w:fill"), TABLE_HEADER_COLOR)
+            cell._tc.get_or_add_tcPr().append(shading)
+            run = cell.paragraphs[0].add_run(_text(label))
+            run.bold = True
+            run.font.color.rgb = RGBColor.from_string("FFFFFF")
         for group, values in table_report.grouped_rows():
             cells = table.add_row().cells
             if group is not None:
@@ -392,7 +397,7 @@ def _write_pdf(output: BytesIO, report: SoftwareReport) -> None:
     paper = {"A3": A3, "A4": A4, "Letter": letter}[_paper(report)]
     page = SimpleDocTemplate(
         output, title=report.title, pagesize=paper if report.style.orientation == "portrait" else landscape(paper),
-        leftMargin=24, rightMargin=24, topMargin=24, bottomMargin=24,
+        leftMargin=24, rightMargin=24, topMargin=24, bottomMargin=36,
     )
     size = report.style.font_size or 8
     body = ParagraphStyle("ReportCell", fontName="KageRegular", fontSize=size, leading=size + 2, splitLongWords=True)
@@ -424,6 +429,12 @@ def _write_pdf(output: BytesIO, report: SoftwareReport) -> None:
                    paragraph(title, cover_heading), PageBreak()]
     else:
         entries = [paragraph(report.title, heading), Spacer(1, 10)]
+    if report.metadata and not report.style.include_summary:
+        # Keep separately requested date, scope and filters without a summary table.
+        for label, value in report.metadata:
+            entries.append(paragraph(f"{label}: {value}", body))
+        entries.append(Spacer(1, 10))
+        report = replace(report, metadata=[])
     usable = page.width - 12
     for table_report, continued in _print_tables(report, usable):
         if continued:
@@ -444,7 +455,7 @@ def _write_pdf(output: BytesIO, report: SoftwareReport) -> None:
             if group is not None:
                 index = len(data)
                 group_styles.extend([("SPAN", (0, index), (-1, index)),
-                                     ("BACKGROUND", (0, index), (-1, index), colors.HexColor("#dce6f0"))])
+                                     ("BACKGROUND", (0, index), (-1, index), colors.HexColor("#F3DBE9"))])
                 data.append([paragraph(group, heading)] + [""] * (len(widths) - 1))
             else:
                 data.append([paragraph(value, style) if table_report.wrap(i) else
@@ -452,9 +463,9 @@ def _write_pdf(output: BytesIO, report: SoftwareReport) -> None:
                              for i, (value, style) in enumerate(zip(row, styles))])
         table = LongTable(data, colWidths=widths, repeatRows=int(report.style.repeat_header), splitInRow=1)
         table.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#24374a")),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#edf2f7")]),
-            ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#cfd8e3")),
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#" + TABLE_HEADER_COLOR)),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#FAF4F8")]),
+            ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#DAC8D5")),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
             ("LEFTPADDING", (0, 0), (-1, -1), padding),
             ("RIGHTPADDING", (0, 0), (-1, -1), padding),
@@ -462,13 +473,12 @@ def _write_pdf(output: BytesIO, report: SoftwareReport) -> None:
         ]))
         entries.append(table)
     def footer(canvas, document):
-        if report.style.page_numbers:
+        if report.style.page_numbers and document.page > 1:
             canvas.setFont("KageRegular", 8)
-            canvas.drawRightString(document.pagesize[0] - 24, 12, f"Page {document.page}")
+            canvas.drawRightString(document.pagesize[0] - 24, 12, str(document.page))
 
     def cover(canvas, document):
         width, height = document.pagesize
         canvas.drawImage(ImageReader(BytesIO(cover_background())), 0, 0, width=width, height=height)
-        footer(canvas, document)
 
     page.build(entries, onFirstPage=cover if report.style.cover else footer, onLaterPages=footer)

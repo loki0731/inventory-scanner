@@ -11,7 +11,6 @@ from sqlalchemy import text
 from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
-from app.db.models import utcnow
 from app.services.report_engine import build_dataset, dataset_stats
 from app.services.report_fields import FIELDS, SOURCES
 from app.services.software_report import MEDIA_TYPES, ReportStyle, SoftwareReport, render_report
@@ -101,21 +100,17 @@ async def generate_document(db, configuration, progress=None):
     if options.include_row_numbers:
         headers, widths, alignments, wraps = ["№", *headers], [0.65, *widths], ["right", *alignments], [False, *wraps]
     metadata = []
-    now = utcnow()
-    if options.include_date:
-        metadata.append(("Generated (UTC)", now.isoformat(timespec="seconds")))
     if options.include_scope:
-        metadata.extend([("Data source", SOURCES[configuration.data_source][0]), ("Asset scope", json.dumps(
-            configuration.scope.model_dump(exclude_defaults=True) or {"type": "all_assets"}, ensure_ascii=False
-        ))])
+        scope = configuration.scope
+        label = scope.type.replace("_", " ").capitalize()
+        if scope.asset_ids:
+            label += f" ({len(scope.asset_ids)})"
+        elif scope.values:
+            label += " · " + ", ".join(scope.values)
+        metadata.extend([("Data source", SOURCES[configuration.data_source][0]), ("Asset scope", label)])
     if options.include_summary:
         metadata.extend((key.title(), value) for key, value in stats.items())
-    if options.include_filters and configuration.audit_query:
-        metadata.append(("Audit filters", json.dumps(configuration.audit_query.model_dump(
-            mode="json", exclude_defaults=True, exclude_none=True), ensure_ascii=False)))
-    if options.include_filters and configuration.filters.conditions:
-        metadata.append(("Filters", json.dumps(configuration.filters.model_dump(exclude_none=True), ensure_ascii=False)))
-    style = ReportStyle(page_size=options.page_size, orientation=options.orientation, font_size=options.font_size,
+    style = ReportStyle(include_summary=options.include_summary, page_size=options.page_size, orientation=options.orientation, font_size=options.font_size,
                         wrap=options.wrap, repeat_header=options.repeat_table_header, cover=options.cover_page,
                         auto_width=options.auto_width, auto_filter=options.auto_filter, freeze_header=options.freeze_header, page_numbers=options.page_numbers)
     report = SoftwareReport(configuration.title, headers, widths, [], sheet="Report", metadata=metadata,

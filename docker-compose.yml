@@ -22,7 +22,9 @@ services:
       start_period: 5s
   backend:
     logging: *kage-logging
-    build: ./backend
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
     environment:
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       LOG_FORMAT: ${LOG_FORMAT:-json}

@@ -12,7 +12,7 @@ export function Sidebar({ onLogout }: { onLogout: () => void }) {
     <>
     <aside className="sidebar">
       <div className="brand">
-        <div className="brand-mark small" aria-hidden="true">KI</div>
+        <img className="brand-mark" src="/icons/kage-logo.png" alt="Kage Inventory" width={44} height={44} />
         <div>
           <strong>Kage Inventory</strong>
           <span>Asset inventory</span>
@@ -25,7 +25,7 @@ export function Sidebar({ onLogout }: { onLogout: () => void }) {
           const { title: label, icon } = section;
           return [
             <NavLink key={to} to={to} title={label} aria-label={label} className={({ isActive }) => (isActive ? 'nav-active' : '')}>
-              <span className="nav-icon" aria-hidden="true">{icon}</span>
+              <img className="nav-icon" src={`/icons/${icon}`} alt="" width={28} height={28} />
               <span className="nav-label">{label}</span>
             </NavLink>,
           ];

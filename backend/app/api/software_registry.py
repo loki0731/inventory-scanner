@@ -1,6 +1,5 @@
 """Global software inventory and software groups."""
 from datetime import date, datetime
-import json
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -413,9 +412,7 @@ async def export_registry(request: RegistryReport, db: AsyncSession = Depends(ge
             report.sections.append(await export_table(db, rows, selection, extra, DEFAULTS[extra], budget, request.format))
     now = utcnow()
     report.title = f"Software Inventory · {label}"
-    filters = selection.model_dump(exclude={"selected", "sort", "descending", "offset", "limit"}, exclude_defaults=True)
-    report.metadata = [("Generated (UTC)", display(now)), ("Scope", label), ("Export mode", request.scope),
-                       ("Filters", json.dumps(filters, ensure_ascii=False) if filters else "—")]
+    report.metadata = [("Scope", label)]
     report.metadata.extend((key.replace("_", " ").capitalize(), value) for key, value in stats.items())
     await db.rollback()
     prefix = ("software_group" if selection.group_id else "software_vendor" if selection.vendor_id

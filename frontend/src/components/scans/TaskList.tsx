@@ -79,7 +79,7 @@ export function TaskList({ refresh, selectedId, onSelect, onChange }: {
       <table className="compact-table">
         <thead><tr>
           {canManage && <PageSelection items={tasks.map((task) => ({ id: task.id, label: task.name }))} selection={selection} />}
-          <th>Task</th><th>Latest collected run</th><th>Results</th><th aria-label="Actions" /></tr></thead>
+          <th>Task</th><th>Latest run</th><th>Results</th><th aria-label="Actions" /></tr></thead>
         <tbody>
           {tasks.map((task) => (
             <tr key={task.id} className={task.id === selectedId ? 'recent-run' : undefined}>
@@ -88,8 +88,8 @@ export function TaskList({ refresh, selectedId, onSelect, onChange }: {
               </td>}
               <td><button className="table-link" aria-expanded={task.id === selectedId}
                 onClick={() => onSelect(task.id === selectedId ? undefined : task.id)}>{task.name}</button></td>
-              <td>{fmt(task.latest_collected_run?.created_at)}</td>
-              <td>{task.latest_collected_run ? <RunTotals counts={task.latest_collected_run.counts} /> : '—'}</td>
+              <td>{fmt(task.latest_run?.created_at)}</td>
+              <td>{task.latest_run ? <RunTotals counts={task.latest_run.counts} /> : '—'}</td>
               <td>{canManage && <div className="compact-actions">
                 <button className="quiet-action" onClick={() => setEdit(task)}>Edit</button>
                 <button className="quiet-action danger-text" disabled={deleting !== undefined} onClick={() => remove(task)}>Delete</button>

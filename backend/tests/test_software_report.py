@@ -37,3 +37,27 @@ def test_source_observations_do_not_include_credential_ids():
     selection = ReportSelection(format="docx", columns=["observations"])
     cell = make_report("Fixture", "192.0.2.1", rows, selection).rows[0][0]
     assert cell == "registry · 7-Zip 25.01 · 25.01\nfilesystem · 7-Zip · 25.01 · C:/Program Files/7-Zip/7z.exe"
+
+
+def test_pdf_summary_toggle_preserves_independent_metadata():
+    import shutil
+    import subprocess
+    import pytest
+    from app.services.software_report import ReportStyle, SoftwareReport
+
+    if not shutil.which("pdftotext"):
+        pytest.skip("PDF text verification requires poppler-utils")
+    for enabled in (False, True):
+        report = SoftwareReport("Inventory", ["Product"], [1], [["Example"]],
+                                metadata=[("Asset scope", "All assets")],
+                                style=ReportStyle(include_summary=enabled, cover=True, page_numbers=True))
+        content = render_report(report, "pdf")
+        text = subprocess.check_output(["pdftotext", "-", "-"], input=content).decode()
+        assert ("Summary" in text) == enabled
+        assert "All assets" in text and "Example" in text
+        first, second = text.strip().split("\f")
+        assert first.strip() == "Inventory"
+        assert second.strip().splitlines()[-1].strip() == "2"
+        assert "Page 2" not in second
+        if not enabled:
+            assert "Field" not in text and "Value" not in text
