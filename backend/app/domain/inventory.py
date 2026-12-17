@@ -1,5 +1,9 @@
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class CollectionStatus(StrEnum):
@@ -9,6 +13,40 @@ class CollectionStatus(StrEnum):
     FAILED = "FAILED"
     UNAVAILABLE = "UNAVAILABLE"
     UNSUPPORTED = "UNSUPPORTED"
+
+
+class UserAccount(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    name: str = Field(min_length=1, max_length=256)
+    account_type: Literal["local", "domain"] = "local"
+    uid: int | None = Field(default=None, ge=0, le=2**32 - 1)
+    gid: int | None = Field(default=None, ge=0, le=2**32 - 1)
+    shell: str | None = Field(default=None, max_length=4096)
+    sid: str | None = Field(default=None, max_length=184, pattern=r"^S-\d+(?:-\d+)+$")
+    enabled: bool | None = None
+
+    def identity(self) -> tuple[str, str]:
+        return ("sid", self.sid) if self.sid else (self.account_type, self.name)
+
+    def sort_key(self) -> tuple[str, str, str, str]:
+        return self.name.casefold(), self.name, self.account_type, self.sid or ""
+
+
+class UsersInventory(BaseModel):
+    status: CollectionStatus
+    items: list[UserAccount] = Field(default_factory=list)
+    collected_at: datetime | None = None
+    retained: bool = False
+
+
+def upgrade_users_section(payload: dict) -> None:
+    legacy = payload.pop("local_users", None)
+    if legacy is not None and "users" not in payload:
+        payload["users"] = {
+            **legacy,
+            "items": [{**item, "account_type": "local"} for item in legacy.get("items", [])],
+        }
 
 
 @dataclass
@@ -62,5 +100,6 @@ class RawInventory:
     features: list[dict] = field(default_factory=list)
     capabilities: list[dict] = field(default_factory=list)
     drivers: list[dict] = field(default_factory=list)
+    users: list[UserAccount] = field(default_factory=list)
     collector_errors: list[dict] = field(default_factory=list)
     coverage: dict[str, dict] = field(default_factory=dict)

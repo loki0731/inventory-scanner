@@ -44,7 +44,7 @@ async def scheduled_scan_pass():
                     continue
                 try:
                     with bind_context(actor_type="scheduler", correlation_id=operation_id()):
-                        await enqueue_scan(db, asset_id)
+                        await enqueue_scan(db, asset_id, scope="scheduled")
                 except ActiveScanError:
                     pass
                 asset.last_scheduled_at = slot

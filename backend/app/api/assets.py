@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.dialects.postgresql import insert
 
 from app.core.auth import require_permission
+from app.core.logging import bind_context, operation_id
 from app.db.database import get_session
 from app.db.models import Asset, Credential, Project, Scan, ScanTask, utcnow
 from app.schemas import (
@@ -214,7 +215,8 @@ async def bulk_scan(data: BulkScanCreate, db: AsyncSession = Depends(get_session
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
-    result = await queue_bulk_targets(db, data, targets)
+    with bind_context(correlation_id=operation_id()):
+        result = await queue_bulk_targets(db, data, targets, scope="individual" if len(targets) == 1 else "bulk")
     await audit(db, "asset.bulk_scan_queued", "asset", details={"count": len(result["queued"])})
     await db.commit()
     return result
@@ -235,6 +237,7 @@ async def validate_credentials(db: AsyncSession, ids: list[int], platform: str) 
 
 async def queue_bulk_targets(
     db: AsyncSession, data: BulkScanCreate, targets: list[str], *, task_credential: bool = False, profile: str = 'full_inventory',
+    scope: str = "individual",
 ) -> dict:
     await lock_catalogue(db)
     await validate_credentials(db, [data.credential_id], data.platform)
@@ -286,7 +289,7 @@ async def queue_bulk_targets(
                 asset.tags = tags
                 asset.inventory_updated_at = utcnow()
         try:
-            scan_id = await enqueue_scan(db, asset.id, profile=profile)
+            scan_id = await enqueue_scan(db, asset.id, profile=profile, scope=scope)
         except ActiveScanError:
             skipped.append({"ip_address": address, "reason": "Asset already has an active scan"})
         else:

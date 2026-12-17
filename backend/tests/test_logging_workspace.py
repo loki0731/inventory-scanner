@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from app.core.config import settings
 from app.core.logging import JsonFormatter, bind_context, sanitize
-from app.db.models import AuditEvent, Scan, UserAccount, utcnow
+from app.db.models import Asset, AuditEvent, Credential, Scan, UserAccount, utcnow
 from app.services import scan_queue as queue
 from app.services.audit import audit
 from app.services.log_retention import prune_logs
@@ -126,6 +126,99 @@ async def test_audit_identifies_session_users_and_restores_known_historical_acto
     assert [(row["action"], row["actor_type"]) for row in result.json()["items"]] == [("user.approved", "user")]
     result = await client.get("/api/v1/audit/events", params={"actor_type": "unknown"})
     assert [(row["action"], row["actor_name"]) for row in result.json()["items"]] == [("asset.deleted", None)]
+
+
+@requires_postgres
+async def test_upgrade_hides_orphaned_task_targets_but_keeps_individual_cancellations(client, postgres):
+    sessions = postgres[0]
+    asset_id = await add_asset(sessions)
+    correlation_id = "a" * 32
+
+    def recover_scopes(connection):
+        config = Config(str(BACKEND / "alembic.ini"))
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0021_scan_scope")
+        command.upgrade(config, "head")
+
+    async with sessions.begin() as db:
+        deleted = Scan(asset_id=asset_id, status="CANCELLED", error="Scan task deleted")
+        completed = Scan(asset_id=asset_id, status="SUCCESS", correlation_id=correlation_id)
+        individual = Scan(asset_id=asset_id, status="CANCELLED")
+        db.add_all([
+            deleted, completed, individual,
+            AuditEvent(action="scan_task.started", resource_type="scan_task", correlation_id=correlation_id),
+        ])
+        await db.flush()
+        connection = await db.connection()
+        await connection.run_sync(recover_scopes)
+
+    workspace = await client.get("/api/v1/scan-tasks/workspace", params={"limit": 1})
+    assert workspace.status_code == 200, workspace.text
+    assert workspace.json()["total"] == 1
+    assert [row["id"] for row in workspace.json()["items"]] == [individual.id]
+    runs = await client.get("/api/v1/scans", params={"individual": "true"})
+    assert [row["id"] for row in runs.json()["items"]] == [individual.id]
+    async with sessions() as db:
+        assert (await db.get(Scan, deleted.id)).scope == "task_target"
+        assert (await db.get(Scan, completed.id)).scope == "task_target"
+
+
+@requires_postgres
+async def test_workspace_groups_subnet_scans_and_filters_schedules(client, postgres):
+    sessions = postgres[0]
+    weekly = {"weekday": 2, "time": "03:30", "timezone": "UTC"}
+    async with sessions.begin() as db:
+        credential = Credential(name="Workspace fixture", type="winrm_password", username="test", encrypted_secret="unused")
+        standalone = Asset(hostname="Standalone host", ip_address="192.0.2.10", platform="windows")
+        scheduled = Asset(hostname="Weekly host", ip_address="192.0.2.11", platform="windows",
+                          schedule=weekly, last_scheduled_at=utcnow())
+        wrong_platform = Asset(hostname="Skipped target", ip_address="192.0.2.2", platform="linux")
+        db.add_all([credential, standalone, scheduled, wrong_platform])
+        await db.flush()
+        scheduled_scan = await queue.enqueue_scan(db, scheduled.id, scope="scheduled")
+
+    parameters = {"platform": "windows", "credential_id": credential.id}
+    base = "/api/v1/scan-tasks"
+    subnet = await client.post(base, json={**parameters, "name": "Office subnet", "targets": "192.0.2.0/30", "schedule": weekly})
+    assert subnet.status_code == 201, subnet.text
+    assert subnet.json()["latest_run"]["counts"] == {"QUEUED": 1, "SKIPPED": 1}
+    single = await client.post(base, json={**parameters, "name": "One host", "targets": "192.0.2.15"})
+    assert single.status_code == 201, single.text
+    manual = await client.post(f"/api/v1/assets/{standalone.id}/scan")
+    assert manual.status_code == 202, manual.text
+    bulk = await client.post("/api/v1/assets/bulk-scan", json={**parameters, "targets": "192.0.2.16/30"})
+    assert bulk.status_code == 202, bulk.text
+
+    all_tasks = await client.get(base + "/workspace")
+    assert all_tasks.status_code == 200, all_tasks.text
+    entries = all_tasks.json()
+    assert entries["total"] == 5
+    assert {row["name"] for row in entries["items"] if row["kind"] != "bulk"} == {
+        "Office subnet", "One host", "Standalone host", "Weekly host",
+    }
+    assert [row["counts"] for row in entries["items"] if row["kind"] == "bulk"] == [{"QUEUED": 2}]
+    batch_id = next(row["id"] for row in entries["items"] if row["kind"] == "bulk")
+    batch = await client.get("/api/v1/scans", params={"batch_id": batch_id})
+    assert batch.status_code == 200 and batch.json()["total"] == 2
+    assert {row["target_ip"] for row in batch.json()["items"]} == {"192.0.2.17", "192.0.2.18"}
+    assert (await client.get(base + "/workspace", params={"limit": 1})).json()["total"] == 5
+
+    schedules = await client.get(base + "/workspace", params={"scheduled": "true"})
+    assert schedules.status_code == 200, schedules.text
+    assert {row["name"] for row in schedules.json()["items"]} == {"Office subnet", "Weekly host"}
+
+    individual = await client.get("/api/v1/scans", params={"individual": "true", "status_group": "active"})
+    assert individual.status_code == 200, individual.text
+    assert individual.json()["total"] == 3
+    assert {row["target_ip"] for row in individual.json()["items"]} == {"192.0.2.10", "192.0.2.11", "192.0.2.15"}
+    log = await client.get("/api/v1/scans/log.txt", params={"individual": "true"})
+    assert f"Scan #{scheduled_scan} |" in log.text
+    assert "192.0.2.1 |" not in log.text and "192.0.2.17 |" not in log.text
+
+    overview = await client.get("/api/v1/dashboard")
+    assert overview.status_code == 200, overview.text
+    assert overview.json()["total_assets"] == 3
+    assert {"discovery_candidates", "stale_assets", "never_scanned"}.isdisjoint(overview.json())
 
 
 @requires_postgres

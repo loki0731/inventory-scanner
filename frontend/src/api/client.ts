@@ -102,7 +102,7 @@ export async function downloadRunLog(taskId: number, runId: number) {
 
 
 export async function downloadScanLog() {
-  await saveDownload(await request('/scans/log.txt'), 'individual-scans.txt');
+  await saveDownload(await request('/scans/log.txt?individual=true'), 'individual-scans.txt');
 }
 
 export async function downloadRegistryReport(selection: { format: SoftwareReportFormat; [key: string]: unknown }) {

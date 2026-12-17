@@ -65,6 +65,8 @@ QUEUED_SCAN_PREDICATE = text("status = 'QUEUED'")
 class Scan(Base):
     __tablename__ = "scans"
     id: Mapped[int] = mapped_column(primary_key=True)
+    scope: Mapped[str] = mapped_column(String(16), default="individual", server_default="individual")
+    queued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
     asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id", ondelete="CASCADE"), index=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -84,6 +86,7 @@ class Scan(Base):
     cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     __table_args__ = (
         Index("ix_scans_asset_started", "asset_id", "started_at"),
+        Index("ix_scans_scope_id", "scope", "id"),
         Index("ix_scans_asset_status", "asset_id", "status"),
         Index("uq_scans_active_asset", "asset_id", unique=True,
               postgresql_where=ACTIVE_SCAN_PREDICATE),

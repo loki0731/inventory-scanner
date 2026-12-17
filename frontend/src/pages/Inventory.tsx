@@ -6,12 +6,17 @@ import { useAccess } from '../auth/access';
 import { AssetModal } from '../components/assets/AssetModal';
 import { Changes } from '../components/inventory/Changes';
 import { InventoryTable } from '../components/inventory/InventoryTable';
+import { Users } from '../components/inventory/Users';
 import { SoftwareExport } from '../components/inventory/SoftwareExport';
 import { SoftwareTable } from '../components/inventory/SoftwareTable';
 import { Loader } from '../components/common/Loader';
 import { fmt, formatSchedule, formatStatus, isCollectedScan, statusClass } from '../utils/format';
 
-type Tab = 'overview' | 'software' | 'other-software' | 'updates' | 'components' | 'changes';
+const tabs = [
+  ['overview', 'Overview'], ['software', 'Applications'], ['other-software', 'Other software'],
+  ['users', 'Users'], ['updates', 'Updates'], ['components', 'OS components'], ['changes', 'Changes'],
+] as const;
+type Tab = typeof tabs[number][0];
 type HostData = { asset: Asset; payload: InventoryPayload; history: InventoryHistoryEvent[] };
 
 function Facts({ title, rows }: { title: string; rows: [string, ReactNode][] }) {
@@ -101,7 +106,7 @@ function Components({ payload }: { payload: InventoryPayload }) {
   </div>;
 }
 
-export function Inventory() {
+export function AssetInventory() {
   const navigate = useNavigate();
   const canManage = useAccess('assets:manage');
   const canExport = useAccess('exports:read');
@@ -109,26 +114,13 @@ export function Inventory() {
   const [params] = useSearchParams();
   const project = params.get('project');
   const requestedTab = params.get('tab');
-  const initialTab = requestedTab === 'software' || requestedTab === 'other-software' ? requestedTab : 'overview';
+  const initialTab = tabs.find(([key]) => key === requestedTab)?.[0] ?? 'overview';
   const [tab, setTab] = useState<Tab>(initialTab);
   const [data, setData] = useState<HostData>();
   const [modal, setModal] = useState(false);
   const [showExport, setShowExport] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const [error, setError] = useState('');
-  const [query, setQuery] = useState('');
-  const [choices, setChoices] = useState<Asset[]>([]);
-
-  useEffect(() => {
-    if (assetId) return;
-    let current = true;
-    const url = new URLSearchParams({ q: query.trim(), limit: '25' });
-    const timer = setTimeout(() => {
-      api<{ items: Asset[] }>(`/assets?${url}`).then(({ items }) => { if (current) setChoices(items); })
-        .catch((e) => { if (current) setError(e.message); });
-    }, query ? 180 : 0);
-    return () => { current = false; clearTimeout(timer); };
-  }, [assetId, query]);
 
   useEffect(() => {
     setTab(initialTab);
@@ -154,7 +146,7 @@ export function Inventory() {
     if (!confirm(`Delete "${asset.hostname}" and its inventory history?`)) return;
     try {
       await api(`/assets/${asset.id}`, { method: 'DELETE' });
-      navigate(project === null ? '/inventory' : `/projects?${new URLSearchParams({ project })}`);
+      navigate(project === null ? '/assets' : `/projects?${new URLSearchParams({ project })}`);
     } catch (e) {
       setError((e as Error).message);
     }
@@ -162,14 +154,13 @@ export function Inventory() {
 
   const applications = host?.payload.software.filter((item) => !item.other_software_reason) ?? [];
   const otherSoftware = host?.payload.software.filter((item) => item.other_software_reason) ?? [];
-  const tabs: [Tab, string][] = [['overview', 'Overview'], ['software', 'Applications'], ['other-software', 'Other software'], ['updates', 'Updates'], ['components', 'OS components'], ['changes', 'Changes']];
   return <>
     <div className="page-head">
       <div>
-        {assetId && <Link className="back-link" to={project === null ? '/inventory' : `/projects?${new URLSearchParams({ project })}`}>
-          ‹ {project === null ? 'Inventory' : project || 'Unassigned'}
-        </Link>}
-        <h2>{host?.asset.hostname || 'Inventory'}</h2>
+        <Link className="back-link" to={project === null ? '/assets' : `/projects?${new URLSearchParams({ project })}`}>
+          ‹ {project === null ? 'Assets' : project || 'Unassigned'}
+        </Link>
+        <h2>{host?.asset.hostname || 'Asset inventory'}</h2>
         {host && <p>{host.asset.ip_address}{host.payload.asset?.os?.name ? ` · ${host.payload.asset.os.name}` : ''}</p>}
       </div>
       {host && <div className="actions">
@@ -181,22 +172,17 @@ export function Inventory() {
       </div>}
     </div>
     {error && <div className="alert error" role="alert">{error}</div>}
-    {!assetId && <section className="panel list-panel">
-      <div className="list-toolbar"><h3>Select a host</h3><input type="search" aria-label="Find a host" placeholder="Search hostname, IP or project" value={query} onChange={(e) => setQuery(e.target.value)} /></div>
-      <InventoryTable headers={['Host', 'IP address', 'Projects']} rows={choices.map((item) => [
-        <button className="table-link" onClick={() => navigate(`/inventory/${item.id}`)}>{item.hostname}</button>, item.ip_address, item.projects.join(', ') || '—',
-      ])} empty="No matching hosts" />
-    </section>}
     {assetId && !host && !error && <Loader />}
     {host && <>
       <section className="panel host-tabs">
         <div className="tabs">
-          {tabs.map(([key, label]) => <button key={key} className={tab === key ? 'tab-active' : ''} onClick={() => setTab(key)}>
+          {tabs.map(([key, label]) => <button key={key} aria-pressed={tab === key} className={tab === key ? 'tab-active' : ''} onClick={() => setTab(key)}>
             {label}{key === 'software' && <em>{applications.length}</em>}{key === 'other-software' && <em>{otherSoftware.length}</em>}
           </button>)}
         </div>
         {tab === 'software' && <SoftwareTable assetId={host.asset.id} key={assetId || 'applications'} software={applications} empty="No applications recorded" />}
         {tab === 'other-software' && <SoftwareTable assetId={host.asset.id} key={'other:' + assetId} software={otherSoftware} empty="No other software recorded" />}
+        {tab === 'users' && <Users key={host.asset.id} users={host.payload.users} windows={host.asset.platform === 'windows'} />}
         {tab === 'updates' && <InventoryTable headers={['Update / KB', 'Description', 'Installed on']}
           rows={(host.payload.updates || []).map((item) => [item.kb, item.description, item.installed_on])}
           empty="No updates recorded for this inventory" />}

@@ -1,8 +1,8 @@
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../api/client';
 import { AuditEvent } from '../types';
-import { fmt, statusClass } from '../utils/format';
+import { statusClass } from '../utils/format';
 import { Empty } from '../components/common/Empty';
 import { Pagination } from '../components/common/Pagination';
 
@@ -14,6 +14,11 @@ const fields = [
 ];
 const limit = 25;
 const actorTypes = ['user', 'system', 'scheduler', 'service', 'unknown'];
+const columns = [
+  ['occurred_at', 'Time'], ['actor_name', 'Actor'], ['action', 'Action'], ['resource_type', 'Resource'], ['outcome', 'Outcome'],
+] as const;
+const dateFormat = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium' });
+const timeFormat = new Intl.DateTimeFormat('en-US', { timeStyle: 'medium' });
 
 export function Audit() {
   const [values, setValues] = useState<Record<string, string>>({});
@@ -21,6 +26,7 @@ export function Audit() {
   const [offset, setOffset] = useState(0);
   const [sort, setSort] = useState('occurred_at');
   const [direction, setDirection] = useState('desc');
+  const [expanded, setExpanded] = useState<AuditEvent['id']>();
   const filters = { ...applied, sort, direction };
   const page = useQuery({
     queryKey: ['audit-events', filters, offset],
@@ -28,8 +34,6 @@ export function Audit() {
       new URLSearchParams({ ...filters, limit: String(limit), offset: String(offset) }), { signal }),
   });
   const rows = page.data?.items || [];
-  const title = ['Time', 'Actor', 'Action', 'Resource', 'Outcome'];
-  const keys = ['occurred_at', 'actor_name', 'action', 'resource_type', 'outcome'];
   const setField = (key: string, value: string) => setValues((current) => ({ ...current, [key]: value }));
   const activeFilters = Object.keys(applied).filter((key) => key !== 'q').length;
 
@@ -65,28 +69,49 @@ export function Audit() {
         </details>
       </form>
       {page.error && <div className="alert error" role="alert">{page.error.message}</div>}
-      <div className="table-wrap">
-        <table className="compact-table">
-          <thead><tr>{title.map((label, index) => <th key={label} aria-sort={sort === keys[index]
-            ? direction === 'asc' ? 'ascending' : 'descending' : 'none'}><button type="button" onClick={() => {
-              setDirection(sort === keys[index] && direction === 'desc' ? 'asc' : 'desc');
-              setSort(keys[index]); setOffset(0);
-            }}>{label}{sort === keys[index] ? direction === 'asc' ? ' ↑' : ' ↓' : ''}</button></th>)}<th>Details</th></tr></thead>
-          <tbody>{rows.map((entry) => <tr key={entry.id}>
-            <td>{fmt(entry.occurred_at)}</td>
-            <td>{entry.actor_name || 'Unknown'}
-              {entry.actor_type && entry.actor_type !== 'unknown' && entry.actor_type !== entry.actor_name &&
-                <small className="cell-meta">{entry.actor_type}</small>}</td>
-            <td>{entry.action}<small className="cell-meta">{entry.event_code}</small></td>
-            <td>{entry.resource_type} {entry.resource_name || entry.resource_id || '—'}</td>
-            <td><span className={statusClass(entry.outcome)}>{entry.outcome}</span></td>
-            <td><details><summary>Event #{entry.id}</summary><dl className="task-configuration">
-              <dt>Request ID</dt><dd>{entry.request_id || '—'}</dd>
-              <dt>Correlation ID</dt><dd>{entry.correlation_id || '—'}</dd>
-              <dt>Source IP</dt><dd>{entry.source_ip || '—'}</dd>
-              <dt>Metadata</dt><dd><code>{JSON.stringify(entry.metadata || {})}</code></dd>
-            </dl></details></td>
-          </tr>)}
+      <div className="table-wrap audit-table-wrap" tabIndex={0} role="region" aria-label="Audit events">
+        <table className="audit-table">
+          <colgroup><col className="audit-time-col" /><col className="audit-actor-col" /><col className="audit-action-col" />
+            <col /><col className="audit-outcome-col" /><col className="audit-details-col" /></colgroup>
+          <thead><tr>{columns.map(([key, label]) => <th scope="col" key={key}
+            aria-sort={sort === key ? direction === 'asc' ? 'ascending' : 'descending' : undefined}>
+            <button type="button" className="audit-sort" onClick={() => {
+              setDirection(sort === key && direction === 'desc' ? 'asc' : 'desc');
+              setSort(key); setOffset(0);
+            }}>{label}<span aria-hidden="true">{sort === key ? direction === 'asc' ? '↑' : '↓' : '↕'}</span></button>
+          </th>)}<th scope="col">Event</th></tr></thead>
+          <tbody>{rows.map((entry, index) => {
+            const open = expanded === entry.id;
+            const occurred = new Date(entry.occurred_at);
+            const detailsId = `audit-event-${entry.id}`;
+            const resource = entry.resource_name || entry.resource_id;
+            return <Fragment key={entry.id}>
+              <tr className={index % 2 ? 'audit-entry audit-alternate' : 'audit-entry'} data-expanded={open}>
+                <td><time className="audit-time" dateTime={entry.occurred_at}>{dateFormat.format(occurred)}
+                  <small className="cell-meta">{timeFormat.format(occurred)}</small></time></td>
+                <td><strong>{entry.actor_name || 'Unknown'}</strong>
+                  {entry.actor_type && entry.actor_type !== 'unknown' && entry.actor_type !== entry.actor_name &&
+                    <small className="cell-meta audit-actor-type">{entry.actor_type}</small>}</td>
+                <td><strong>{entry.action}</strong>{entry.event_code && <code className="cell-meta">{entry.event_code}</code>}</td>
+                <td><strong>{resource || entry.resource_type || '—'}</strong>
+                  {resource && entry.resource_type && <small className="cell-meta">{entry.resource_type}</small>}</td>
+                <td><span className={statusClass(entry.outcome === 'failure' ? 'failed' : entry.outcome)}>{entry.outcome}</span></td>
+                <td><button type="button" className="audit-event-toggle" aria-expanded={open}
+                  aria-controls={open ? detailsId : undefined} aria-label={`Details for event #${entry.id}`}
+                  onClick={() => setExpanded(open ? undefined : entry.id)}>
+                  <span>#{entry.id}</span><span className="audit-chevron" aria-hidden="true" />
+                </button></td>
+              </tr>
+              {open && <tr className="audit-details-row"><td colSpan={6}><div id={detailsId} className="audit-details">
+                <dl>
+                  <div><dt>Request ID</dt><dd><code>{entry.request_id || '—'}</code></dd></div>
+                  <div><dt>Correlation ID</dt><dd><code>{entry.correlation_id || '—'}</code></dd></div>
+                  <div><dt>Source IP</dt><dd><code>{entry.source_ip || '—'}</code></dd></div>
+                </dl>
+                <div className="audit-metadata"><h3>Metadata</h3><pre><code>{JSON.stringify(entry.metadata || {}, null, 2)}</code></pre></div>
+              </div></td></tr>}
+            </Fragment>;
+          })}
           {!rows.length && <tr><td colSpan={6}><Empty text={page.isPending ? 'Loading events…' : 'No matching audit events'} /></td></tr>}
           </tbody>
         </table>

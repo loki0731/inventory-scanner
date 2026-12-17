@@ -125,7 +125,7 @@ export function Assets({ projectName }: { projectName?: string }) {
           {canManage && <BulkDelete selection={selection} resource="assets" path={(id) => `/assets/${id}`}
             consequence="Deleting an asset removes its inventory history from the workspace." onDeleted={bump} />}
           {loading ? <Loader /> : (
-            <AssetTable rows={rows} selection={canManage ? selection : undefined} onEdit={canManage ? setModal : undefined} onDelete={canManage ? remove : undefined} onInventory={(a) => canInventory ? navigate(`/inventory/${a.id}${projectName === undefined ? '' : `?${new URLSearchParams({ project: projectName })}`}`) : navigate(`/assets/${a.id}`)} />
+            <AssetTable rows={rows} selection={canManage ? selection : undefined} onEdit={canManage ? setModal : undefined} onDelete={canManage ? remove : undefined} onInventory={(a) => canInventory ? navigate(`/assets/${a.id}/inventory${projectName === undefined ? '' : `?${new URLSearchParams({ project: projectName })}`}`) : navigate(`/assets/${a.id}`)} />
           )}
           <Pagination offset={offset} limit={limit} total={total} onPage={setOffset}
             onLimit={(size) => { setLimit(size); setOffset(0); }} />

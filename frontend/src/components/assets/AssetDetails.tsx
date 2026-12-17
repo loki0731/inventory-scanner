@@ -68,6 +68,7 @@ export function AssetDetails({ id, onClose }: { id: number; onClose: () => void 
           <span className="eyebrow">Inventory</span>
           {isCollectedScan(a.last_scan_status) && <h3><span className={statusClass(a.last_scan_status ?? undefined)}>{formatStatus(a.last_scan_status)}</span></h3>}
           <p>Last successful inventory: {fmt(a.last_scan_at)}</p>
+          {canInventory && <Link className="table-link" to={`/assets/${a.id}/inventory?tab=users`}>Users</Link>}
         </div>
         <div>
           <span className="eyebrow">Configuration</span>

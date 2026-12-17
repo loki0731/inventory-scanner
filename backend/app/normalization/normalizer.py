@@ -20,7 +20,7 @@ import hashlib
 import json
 import re
 
-from app.domain.inventory import RawInventory
+from app.domain.inventory import RawInventory, UserAccount, UsersInventory
 from app.domain.software_policy import is_inventory_software
 from app.core.config import settings
 
@@ -190,6 +190,11 @@ def normalize(
         ),
     }
 
+    if users := raw.coverage.get("users"):
+        payload["users"] = UsersInventory(
+            status=users["status"], items=sorted(raw.users, key=UserAccount.sort_key),
+        ).model_dump(mode="json", exclude_none=True)
+
     # Финальная страховка: чистит NUL во ВСЕХ строках payload,
     # включая asset/os, updates, services, features, capabilities, drivers,
     # а также ключи вложенных dict (evidence).
@@ -208,6 +213,9 @@ def fingerprint(payload: dict) -> str:
         ],
         "updates": payload.get("updates"),
     }
+    if users := payload.get("users"):
+        if users["items"] or users.get("collected_at"):
+            stable["users"] = users["items"]
     return hashlib.sha256(
         json.dumps(stable, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     ).hexdigest()

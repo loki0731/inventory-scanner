@@ -49,7 +49,7 @@ def installation_date(value):
         return None
 
 
-def projected_rows(asset_id, payload, observed_at, consolidated=None):
+def projected_rows(asset_id, payload, observed_at, consolidated=None, *, accept_partial=False):
     rows = {}
     coverage = payload.get("coverage") or {}
     for item in consolidate_software(payload.get("software", [])) if consolidated is None else consolidated:
@@ -86,7 +86,7 @@ def projected_rows(asset_id, payload, observed_at, consolidated=None):
             first_seen=timestamp(item.get("first_seen"), observed_at),
             last_seen=timestamp(item.get("last_seen"), observed_at),
             observed_at=observed_at, status=status,
-            last_successful_inventory=observed_at if status == "PRESENT" and completed else None,
+            last_successful_inventory=observed_at if status == "PRESENT" and (completed or accept_partial) else None,
         )
         existing = rows.get(key)
         if existing:
@@ -167,14 +167,14 @@ def registry_update(table=installations):
     )
 
 
-async def update_registry(db, snapshot, observed_at, consolidated):
+async def update_registry(db, snapshot, observed_at, consolidated, *, accept_partial=False):
     previous = {row["key"]: dict(row) for row in (await db.execute(
         select(installations).where(installations.c.asset_id == snapshot.asset_id)
     )).mappings()}
     if any(row["observed_at"] > observed_at for row in previous.values()):
         return
     updates, events = reconcile(
-        previous, projected_rows(snapshot.asset_id, snapshot.payload, observed_at, consolidated),
+        previous, projected_rows(snapshot.asset_id, snapshot.payload, observed_at, consolidated, accept_partial=accept_partial),
         snapshot.payload.get("coverage") or {}, observed_at, snapshot.scan_id,
     )
     if updates:

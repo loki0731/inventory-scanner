@@ -5,15 +5,16 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field, IPvAnyAddress, StringConstraints
-from sqlalchemy import case, func, select, update
+from sqlalchemy import String, case, cast, func, literal, select, union_all, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.api.assets import queue_bulk_targets, validate_credentials
 from app.services.target_discovery import TargetSelection, parse_targets
-from app.core.auth import require_permission
+from app.core.auth import Principal, require_permission
 from app.db.database import get_session
 from app.db.models import Asset, Credential, Scan, ScanTask, ScanTaskRun, ScanTaskTarget, utcnow
-from app.schemas import BulkScanCreate, Label, WeeklySchedule
+from app.schemas import AssetOut, BulkScanCreate, Label, WeeklySchedule
 from app.domain.task_credentials import task_credential_ids
 from app.services.audit import audit, changed
 from app.core.logging import bind_context, clean_text, operation_id
@@ -118,6 +119,7 @@ async def start_run(db: AsyncSession, task: ScanTask, selection: TargetSelection
     correlation_id = operation_id()
     with bind_context(correlation_id=correlation_id, task_id=task.id):
         result = await queue_bulk_targets(db, config, selection.reachable, task_credential=True,
+                                          scope="task_single" if len(selection.targets) == 1 else "task_target",
                                           profile=task.configuration.get("profile", "full_inventory"))
     run = ScanTaskRun(task_id=task.id, name=task.name, configuration=task.configuration, correlation_id=correlation_id)
     db.add(run)
@@ -141,6 +143,10 @@ async def list_tasks(db: Annotated[AsyncSession, Depends(get_session)],
                      limit: Annotated[int, Query(ge=1, le=100)] = 25,
                      offset: Annotated[int, Query(ge=0)] = 0):
     tasks = (await db.scalars(select(ScanTask).order_by(ScanTask.id.desc()).offset(offset).limit(limit))).all()
+    return {"items": await task_documents(db, tasks), "total": await db.scalar(select(func.count()).select_from(ScanTask))}
+
+
+async def task_documents(db: AsyncSession, tasks):
     task_ids = [task.id for task in tasks]
     latest = select(ScanTaskRun.task_id, func.max(ScanTaskRun.id)).where(
         ScanTaskRun.task_id.in_(task_ids)
@@ -150,12 +156,86 @@ async def list_tasks(db: Annotated[AsyncSession, Depends(get_session)],
     run_ids = set(latest_ids.values()) | set(collected_ids.values())
     runs = (await db.scalars(select(ScanTaskRun).where(ScanTaskRun.id.in_(run_ids)))).all()
     by_id = {run["id"]: run for run in await summarize_runs(db, runs)}
-    return {"items": [{
+    return [{
         **task_document(task),
         "latest_run": by_id.get(latest_ids.get(task.id)),
         "latest_collected_run": by_id.get(collected_ids.get(task.id)),
-    } for task in tasks], "total": await db.scalar(select(func.count()).select_from(ScanTask))}
+    } for task in tasks]
 
+
+
+@router.get("/workspace")
+async def task_workspace(
+    db: Annotated[AsyncSession, Depends(get_session)],
+    principal: Annotated[Principal, Depends(require_permission("scans:read"))],
+    scheduled: bool = False,
+    limit: Annotated[int, Query(ge=1, le=100)] = 25,
+    offset: Annotated[int, Query(ge=0)] = 0,
+):
+    task_time = select(func.max(ScanTaskRun.created_at)).where(ScanTaskRun.task_id == ScanTask.id).scalar_subquery()
+    task_rows = select(literal("task").label("kind"), ScanTask.id.label("id"),
+                       func.coalesce(task_time, ScanTask.created_at).label("latest_at"))
+    if scheduled:
+        task_rows = task_rows.where(func.json_typeof(ScanTask.configuration["schedule"]) == "object")
+    sources = [task_rows]
+
+    asset_schedule = func.json_typeof(Asset.schedule) == "object"
+    include_asset_schedules = principal.allows("assets:read")
+    if include_asset_schedules:
+        sources.append(select(literal("schedule"), Asset.id, Asset.last_scheduled_at).where(asset_schedule))
+    scan_time = func.coalesce(Scan.queued_at, Scan.started_at, Scan.finished_at)
+    if not scheduled:
+        scopes = Scan.scope.in_(("individual", "scheduled"))
+        if include_asset_schedules:
+            scopes = scopes & ((Scan.scope != "scheduled") | asset_schedule.is_not(True))
+        sources.append(select(literal("scan"), Scan.id, scan_time).join(Asset).where(scopes))
+        sources.append(select(literal("bulk"), func.min(Scan.id), func.max(scan_time)).where(Scan.scope == "bulk")
+                       .group_by(func.coalesce(Scan.correlation_id, cast(Scan.id, String))))
+
+    items = union_all(*sources).subquery()
+    total = await db.scalar(select(func.count()).select_from(items))
+    page = (await db.execute(select(items).order_by(items.c.latest_at.desc().nulls_last(), items.c.id.desc(), items.c.kind)
+                             .offset(offset).limit(limit))).all()
+    ids = {kind: [row.id for row in page if row.kind == kind] for kind in ("task", "schedule", "scan", "bulk")}
+
+    tasks = (await db.scalars(select(ScanTask).where(ScanTask.id.in_(ids["task"])))).all() if ids["task"] else []
+    documents = {task["id"]: task for task in await task_documents(db, tasks)} if tasks else {}
+
+    assets = {}
+    if ids["schedule"]:
+        latest_scheduled = select(func.max(Scan.id)).where(Scan.asset_id == Asset.id, Scan.scope == "scheduled").correlate(Asset)
+        rows = await db.execute(select(Asset, Scan.status).outerjoin(Scan, Scan.id == latest_scheduled.scalar_subquery())
+                                .where(Asset.id.in_(ids["schedule"])))
+        assets = {asset.id: (AssetOut.model_validate(asset), status) for asset, status in rows}
+
+    scans = {}
+    if ids["scan"]:
+        rows = await db.execute(select(Scan, Asset.hostname).join(Asset).where(Scan.id.in_(ids["scan"])))
+        scans = {scan.id: (scan, hostname) for scan, hostname in rows}
+
+    bulk_counts: dict[int, dict[str, int]] = {}
+    if ids["bulk"]:
+        batch = aliased(Scan)
+        rows = await db.execute(select(batch.id, Scan.status, func.count()).select_from(batch).join(
+            Scan, (Scan.correlation_id == batch.correlation_id) | (Scan.id == batch.id)
+        ).where(batch.id.in_(ids["bulk"]), Scan.scope == "bulk").group_by(batch.id, Scan.status))
+        for batch_id, status, count in rows:
+            bulk_counts.setdefault(batch_id, {})[status] = count
+
+    result = []
+    for row in page:
+        entry = {"id": row.id, "kind": row.kind, "latest_at": row.latest_at}
+        if row.kind == "task" and (task := documents.get(row.id)):
+            result.append({**entry, "name": task["name"], "counts": (task.get("latest_run") or {}).get("counts", {}), "task": task})
+        elif row.kind == "schedule" and row.id in assets:
+            asset, status = assets[row.id]
+            result.append({**entry, "name": asset.hostname, "counts": {status: 1} if status else {}, "asset": asset})
+        elif row.kind == "scan" and row.id in scans:
+            scan, hostname = scans[row.id]
+            result.append({**entry, "name": hostname, "counts": {scan.status: 1}, "scheduled": scan.scope == "scheduled"})
+        elif row.kind == "bulk":
+            result.append({**entry, "name": f"Multi-host scan #{row.id}", "counts": bulk_counts.get(row.id, {})})
+    return {"items": result, "total": total}
 
 
 @router.post("", status_code=201, dependencies=[Depends(require_permission("scans:manage"))])

@@ -1,6 +1,6 @@
 """Exercise the software registry through its PostgreSQL and HTTP entry points."""
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta
 from io import BytesIO
 from secrets import token_urlsafe
 
@@ -8,9 +8,11 @@ from docx import Document
 from httpx import ASGITransport, AsyncClient
 from openpyxl import load_workbook
 import pytest
+from sqlalchemy import update
 
 from app.core.auth import SESSION_COOKIE, token_digest
 from app.db.models import AccessRole, AccountSession, Asset, UserAccount, utcnow
+from app.db.software_registry import installations
 from app.domain.inventory import RawInventory, SoftwareItem
 from app.main import app
 from app.normalization.normalizer import normalize
@@ -174,6 +176,49 @@ async def test_projection_versions_failures_removal_reappearance(client, postgre
     assert removed["total"] == 2
     await scan(monkeypatch, asset, app_1c + latest)
     assert (await query(client, view="changes", rules=[rule("event_type", "equals", "reappeared")]))["total"] == 1
+
+
+async def test_partial_windows_inventory_dates_for_hosts_and_confirmed_software(client, postgres, monkeypatch):
+    asset = await host(postgres, "partial-win", "Office", "default")
+    older = ("Older application", "1.0", "Example")
+    current = ("Current application", "2.0", "Example")
+    await scan(monkeypatch, asset, [older])
+    first = (await query(client, asset_id=asset))["items"][0]
+    older_date = datetime.fromisoformat(first["last_successful_inventory"])
+
+    await scan(monkeypatch, asset, [current], status="PARTIAL_SUCCESS")
+    listed = (await client.get(f"/api/v1/assets/{asset}")).json()
+    scanned_at = datetime.fromisoformat(listed["last_scan_at"])
+    assert listed["last_scan_status"] == "PARTIAL_SUCCESS" and scanned_at > older_date
+
+    entries = {item["name"]: item for item in (await query(client, asset_id=asset))["items"]}
+    confirmed, stale = entries[current[0]], entries[older[0]]
+    assert confirmed["status"] == "PRESENT"
+    assert datetime.fromisoformat(confirmed["last_successful_inventory"]) == scanned_at
+    assert stale["status"] == "STALE"
+    assert datetime.fromisoformat(stale["last_successful_inventory"]) == older_date
+    async with postgres[0].begin() as db:
+        await db.execute(update(installations).where(installations.c.asset_id == asset,
+                         installations.c.base_name == current[0]).values(last_successful_inventory=None))
+    legacy = await query(client, asset_id=asset, rules=[rule("name", "equals", current[0])])
+    assert datetime.fromisoformat(legacy["items"][0]["last_successful_inventory"]) == scanned_at
+
+    # A host keeps its own inventory date even when the selection contains only stale software.
+    hosts = await query(client, view="assets", asset_id=asset, rules=[rule("name", "equals", older[0])])
+    assert datetime.fromisoformat(hosts["items"][0]["last_successful_inventory"]) == scanned_at
+
+    scope = {"type": "selected_assets", "asset_ids": [asset]}
+    config = {"data_source": "assets", "layout": "by_asset", "scope": scope, "columns": [{"field": "asset.last_success"}]}
+    report = "/api/v1/exports/reports/preview"
+    preview = await client.post(report, json=config)
+    assert preview.status_code == 200, preview.text
+    assert datetime.fromisoformat(preview.json()["rows"][0][0]) == scanned_at
+
+    await scan(monkeypatch, asset, status="FAILED")
+    hosts = await query(client, view="assets", asset_id=asset)
+    assert datetime.fromisoformat(hosts["items"][0]["last_successful_inventory"]) == scanned_at
+    preview = await client.post(report, json=config)
+    assert datetime.fromisoformat(preview.json()["rows"][0][0]) == scanned_at
 
 
 async def test_reports_use_entire_sql_selection_in_all_formats(client, postgres, monkeypatch):

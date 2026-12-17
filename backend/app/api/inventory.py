@@ -11,6 +11,7 @@ from app.services.software_report import (
     report_rows, report_table, search_terms,
 )
 from app.db.database import get_session
+from app.domain.inventory import upgrade_users_section
 from app.services.inventory_projection import inventory_software
 from app.db.models import Asset,InventoryEvent,InventorySnapshot,utcnow
 router=APIRouter(prefix="/api/v1")
@@ -29,7 +30,9 @@ async def _inventory_document(db: AsyncSession, asset: Asset) -> dict:
     row = await _latest(db, asset.id)
     if row is None:
         return {"schema_version": "1.0", "software": []}
-    return {**row.payload, "software": inventory_software(asset, row, utcnow())}
+    document = {**row.payload, "software": inventory_software(asset, row, utcnow())}
+    upgrade_users_section(document)
+    return document
 
 
 @router.get("/assets/{asset_id}/inventory/history", dependencies=[Depends(require_permission("inventory:read"))])

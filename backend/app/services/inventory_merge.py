@@ -10,6 +10,11 @@ def merge_raw_inventory(base: RawInventory, extra: RawInventory) -> None:
         entries = getattr(base, section)
         entries.extend(entry for entry in getattr(extra, section) if entry not in entries)
 
+    users = {user.identity(): user for user in base.users}
+    for user in extra.users:
+        users.setdefault(user.identity(), user)
+    base.users = list(users.values())
+
     for field in fields(SystemInfo):
         current = getattr(base.system, field.name)
         value = getattr(extra.system, field.name)

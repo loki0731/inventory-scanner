@@ -188,14 +188,11 @@ class InventoryEventOut(BaseModel):
 
 
 class DashboardOut(BaseModel):
-    discovery_candidates: int = 0
     partial_assets: int = 0
-    stale_assets: int = 0
     failures_by_status: dict[str, int] = Field(default_factory=dict)
     total_assets: int
     healthy_assets: int
     failed_assets: int
-    never_scanned: int
     total_software: int
     last_scan_at: datetime | None
 

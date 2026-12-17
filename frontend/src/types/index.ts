@@ -124,6 +124,12 @@ export type InventoryPayload = {
   capabilities?: { name: string; display_name?: string; state?: string; version?: string }[];
   drivers?: { name: string; provider?: string; version?: string; class?: string }[];
   services?: { name: string; display_name?: string; state?: string; start_mode?: string; product_name?: string }[];
+  users?: {
+    status: 'SUCCESS' | 'EMPTY' | 'PARTIAL' | 'FAILED' | 'UNAVAILABLE' | 'UNSUPPORTED';
+    items: { name: string; account_type: 'local' | 'domain'; uid?: number; gid?: number; shell?: string; sid?: string; enabled?: boolean }[];
+    collected_at?: string;
+    retained?: boolean;
+  };
   coverage?: Record<string, {
     status: string; collector?: string; scope?: string; reason?: string; duration_ms?: number; observations?: number;
     paths?: { path: string; status: string; entries?: number; errors?: number }[];
@@ -200,6 +206,14 @@ export type ScanTask = ScanTaskSettings & {
   latest_run?: ScanTaskRun | null;
   latest_collected_run?: ScanTaskRun | null;
 };
+
+export type ScanWorkspaceEntry = {
+  id: number;
+  name: string;
+  latest_at: string | null;
+  counts: Record<string, number>;
+} & ({ kind: 'task'; task: ScanTask } | { kind: 'schedule'; asset: Asset } |
+  { kind: 'scan'; scheduled: boolean } | { kind: 'bulk' });
 
 export type ConnectionCheck = {
   ip_address: string;

@@ -48,10 +48,10 @@ def _try_asset_lock(asset_id: int):
     return select(func.pg_try_advisory_xact_lock(_ASSET_LOCK_NAMESPACE, asset_id))
 
 
-async def enqueue_scan(db: AsyncSession, asset_id: int, *, profile: str = "full_inventory") -> int:
+async def enqueue_scan(db: AsyncSession, asset_id: int, *, profile: str = "full_inventory", scope: str = "individual") -> int:
     correlation_id = operation_id()
     scan_id = await db.scalar(
-        insert(Scan).values(asset_id=asset_id, status="QUEUED", profile=profile, correlation_id=correlation_id)
+        insert(Scan).values(asset_id=asset_id, status="QUEUED", profile=profile, scope=scope, correlation_id=correlation_id)
         .on_conflict_do_nothing(
             index_elements=[Scan.asset_id], index_where=ACTIVE_SCAN_PREDICATE,
         )

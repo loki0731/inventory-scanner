@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 
 from cryptography.exceptions import InvalidTag
 from fastapi.encoders import jsonable_encoder
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,7 +26,7 @@ from app.db.database import SessionLocal
 from app.db.models import (
     Asset, Credential, InventoryEvent, InventorySnapshot, Scan, ScanTaskRun, ScanTaskTarget, Software,
 )
-from app.domain.inventory import CollectionStatus, RawInventory
+from app.domain.inventory import CollectionStatus, RawInventory, UserAccount, UsersInventory, upgrade_users_section
 from app.domain.software_policy import is_inventory_software
 from app.domain.task_credentials import task_credential_ids
 from app.connections.ssh import SSHConnection
@@ -34,6 +35,7 @@ from app.connections.base import Connection
 
 # Linux
 from app.collectors.linux.system import LinuxSystemCollector
+from app.collectors.linux.users import LinuxUsersCollector
 from app.collectors.linux.dpkg import DpkgCollector
 from app.collectors.linux.rpm import RpmCollector
 from app.collectors.linux.apk import ApkCollector
@@ -50,6 +52,7 @@ from app.collectors.windows.filesystem import WindowsFilesystemCollector  # 5
 from app.collectors.windows.services import WindowsServicesCollector      # 6
 from app.collectors.windows.features import WindowsFeaturesCollector      # 7
 from app.collectors.windows.updates import WindowsUpdateCollector
+from app.collectors.windows.users import WindowsUsersCollector
 
 from app.services.software_aggregation import consolidate_software
 from app.normalization.normalizer import normalize, diff_inventory, fingerprint
@@ -93,6 +96,7 @@ _WINDOWS_COLLECTORS = [
     (WindowsServicesCollector,   False, "services"),                      # 6
     (WindowsFeaturesCollector,   False, "features/capabilities/drivers"), # 7
     (WindowsUpdateCollector,     False, "kb updates"),
+    (WindowsUsersCollector, False, "user accounts"),
 ]
 
 
@@ -308,6 +312,7 @@ async def collect_with_credential(
                             details={"scan_id": scan_id, "asset_id": asset.id})
                 await db.commit()
 
+        software_only = getattr(asset, "inventory_profile", "full_inventory") == "software_inventory"
         if asset.platform == "linux":
             stage = f"SSH connection to {asset.ip_address}:{credential.port or 22}"
             record_stage(stage)
@@ -315,7 +320,7 @@ async def collect_with_credential(
             if events is not None:
                 events.append(stage_event("connection", "SUCCESS", started=connection_started))
             stage = "Linux inventory collection"
-            ok, failed = await _collect_linux(connection, raw_inventory)
+            ok, failed = await _collect_linux(connection, raw_inventory, software_only=software_only)
         elif asset.platform == "windows":
             connection = _create_winrm(asset, credential, secret)
             stage = f"WinRM connection to {asset.ip_address}:{connection.port} ({'HTTPS' if connection.https else 'HTTP'})"
@@ -324,10 +329,7 @@ async def collect_with_credential(
             if events is not None:
                 events.append(stage_event("connection", "SUCCESS", started=connection_started))
             stage = "Windows inventory collection"
-            if getattr(asset, "inventory_profile", "full_inventory") == "software_inventory":
-                ok, failed = await _collect_windows(connection, raw_inventory, software_only=True)
-            else:
-                ok, failed = await _collect_windows(connection, raw_inventory)
+            ok, failed = await _collect_windows(connection, raw_inventory, software_only=software_only)
         else:
             raise ScanFailure("FAILED", f"Unsupported platform: {asset.platform}")
 
@@ -369,6 +371,44 @@ async def collect_with_credential(
                 logger.warning("Error closing connection for scan %s", scan_id, exc_info=True)
 
 
+def _update_users(payload: dict, previous: InventorySnapshot | None, scan: Scan) -> None:
+    prior_payload = dict(previous.payload) if previous else {}
+    upgrade_users_section(prior_payload)
+    upgrade_users_section(payload)
+    prior = prior_payload.get("users")
+    incoming = payload.pop("users", None)
+    if incoming is None or scan.profile == "software_inventory":
+        if prior is not None:
+            payload["users"] = prior
+        return
+
+    try:
+        users = UsersInventory.model_validate(incoming)
+    except ValidationError:
+        users = UsersInventory(status=CollectionStatus.FAILED)
+    users.retained = False
+    users.collected_at = None
+    if users.status == CollectionStatus.EMPTY:
+        users.items = []
+        users.collected_at = scan.finished_at
+    elif users.status in {CollectionStatus.SUCCESS, CollectionStatus.PARTIAL} and users.items:
+        users.collected_at = scan.finished_at
+        if prior and users.status == CollectionStatus.PARTIAL:
+            merged = {user.identity(): user for user in users.items}
+            for user in UsersInventory.model_validate(prior).items:
+                merged.setdefault(user.identity(), user)
+            users.retained = len(merged) > len(users.items)
+            users.items = sorted(merged.values(), key=UserAccount.sort_key)
+    else:
+        users.items = []
+        if prior and users.status in {CollectionStatus.FAILED, CollectionStatus.UNAVAILABLE, CollectionStatus.PARTIAL}:
+            prior_users = UsersInventory.model_validate(prior)
+            users.items = prior_users.items
+            users.collected_at = prior_users.collected_at
+            users.retained = bool(users.items) or users.collected_at is not None
+    payload["users"] = users.model_dump(mode="json", exclude_none=True)
+
+
 async def save_inventory(db: AsyncSession, scan: Scan, asset: Asset, payload: dict) -> None:
     from app.services.software_registry_projection import update_registry
 
@@ -385,6 +425,7 @@ async def save_inventory(db: AsyncSession, scan: Scan, asset: Asset, payload: di
         previous_scan = await db.get(Scan, previous.scan_id)
         if previous_scan and previous_scan.started_at and previous_scan.started_at > scan.started_at:
             return
+    _update_users(payload, previous, scan)
     if previous and payload.get("profile") == "software_inventory":
         for section in ("updates", "features", "capabilities", "drivers"):
             if section in previous.payload:
@@ -433,7 +474,8 @@ async def save_inventory(db: AsyncSession, scan: Scan, asset: Asset, payload: di
     asset.last_scan_at = scan.finished_at
     asset.inventory_fingerprint = fp
     await db.flush()
-    await update_registry(db, snapshot, scan.finished_at or snapshot.collected_at, consolidated)
+    await update_registry(db, snapshot, scan.finished_at or snapshot.collected_at, consolidated,
+                          accept_partial=asset.platform == "windows")
     if settings.cve_monitor_import_url:
         from app.db.models import SnapshotDelivery
         db.add(SnapshotDelivery(snapshot_id=snapshot.id))
@@ -466,7 +508,7 @@ def _pick_linux_collectors(raw: RawInventory) -> list:
     return []
 
 
-async def _collect_linux(connection: SSHConnection, raw: RawInventory) -> tuple[int, int]:
+async def _collect_linux(connection: SSHConnection, raw: RawInventory, *, software_only: bool = False) -> tuple[int, int]:
     ok = failed = 0
     try:
         status = await _run_collector(LinuxSystemCollector(), connection, raw)
@@ -482,7 +524,9 @@ async def _collect_linux(connection: SSHConnection, raw: RawInventory) -> tuple[
     if not collectors:
         raw.coverage["package_manager"] = {"collector": None, "status": CollectionStatus.UNSUPPORTED}
         raw.collector_errors.append({"collector": "package_manager", "error": "UNSUPPORTED"})
-        return ok, failed + 1
+        failed += 1
+    if not software_only:
+        collectors.append(LinuxUsersCollector())
     for collector in collectors:
         try:
             status = await _run_collector(collector, connection, raw)
@@ -508,7 +552,7 @@ async def _collect_windows(connection: WinRMConnection, raw: RawInventory, *, so
     ok = failed = 0
 
     for cls, critical, description in _WINDOWS_COLLECTORS:
-        if software_only and cls in {WindowsFeaturesCollector, WindowsUpdateCollector}:
+        if software_only and cls in {WindowsFeaturesCollector, WindowsUpdateCollector, WindowsUsersCollector}:
             continue
         collector = cls()
         try:
@@ -602,6 +646,7 @@ def _create_winrm(asset: Asset, credential: Credential, secret: str) -> WinRMCon
 # ---------------------------------------------------------------------------
 
 _COLLECTOR_SCOPES = {
+    "users": "Local and domain user accounts visible to this asset",
     "registry": "Accessible machine and user uninstall hives",
     "msi": "Products visible to Windows Installer under this account",
     "appx": "AppX packages visible under the reported user scope",
@@ -667,7 +712,7 @@ async def _run_collector(collector, connection, raw: RawInventory) -> Collection
         entry = raw.coverage.setdefault(source, {"collector": collector.name, "status": status})
         entry["duration_ms"] = round((monotonic() - started) * 1000)
         entry.setdefault("scope", _COLLECTOR_SCOPES.get(source, collector.name))
-        entry["observations"] = sum(item.source == source for item in raw.software)
+        entry["observations"] = len(raw.users) if source == "users" else sum(item.source == source for item in raw.software)
         if entry["status"] not in {CollectionStatus.SUCCESS, CollectionStatus.EMPTY}:
             entry.setdefault("reason", "Scope verification incomplete" if entry["status"] == CollectionStatus.PARTIAL
                              else "Collector reported no verified coverage")

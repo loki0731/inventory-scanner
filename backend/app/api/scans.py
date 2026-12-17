@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -16,6 +16,7 @@ from app.services.scan_queue import cancel_scan
 router = APIRouter(
     prefix="/api/v1/scans",
 )
+INDIVIDUAL_SCOPES = ("individual", "task_single", "scheduled")
 
 
 @router.get("", response_model=Page[ScanOut], dependencies=[Depends(require_permission("scans:read"))])
@@ -26,9 +27,21 @@ async def scans(
     asset_id: int | None = None,
     db: AsyncSession = Depends(get_session),
     status_group: Literal["collected", "active"] | None = None,
+    individual: bool = False,
+    batch_id: Annotated[int | None, Query(gt=0)] = None,
 ):
     query = select(Scan, Asset.hostname, Asset.ip_address).join(Asset)
     count_query = select(func.count()).select_from(Scan)
+    if individual:
+        query = query.where(Scan.scope.in_(INDIVIDUAL_SCOPES))
+        count_query = count_query.where(Scan.scope.in_(INDIVIDUAL_SCOPES))
+    if batch_id is not None:
+        batch = await db.get(Scan, batch_id)
+        if batch is None or batch.scope != "bulk":
+            raise HTTPException(404, "Scan batch not found")
+        matching = Scan.correlation_id == batch.correlation_id if batch.correlation_id else Scan.id == batch.id
+        query = query.where(Scan.scope == "bulk", matching)
+        count_query = count_query.where(Scan.scope == "bulk", matching)
 
     if status:
         query = query.where(Scan.status == status)
@@ -68,9 +81,10 @@ async def scans(
 
 
 @router.get("/log.txt", dependencies=[Depends(require_permission("scans:read"))])
-async def download_scan_log(db: AsyncSession = Depends(get_session)):
+async def download_scan_log(db: AsyncSession = Depends(get_session), individual: bool = False):
     engine = db.bind
     newest_id = await db.scalar(select(func.max(Scan.id)))
+    scope = [Scan.scope.in_(INDIVIDUAL_SCOPES)] if individual else []
 
     async def stream():
         yield "Inventory Scanner | Individual scan log\n" + "=" * 60 + "\n"
@@ -79,7 +93,8 @@ async def download_scan_log(db: AsyncSession = Depends(get_session)):
             async with AsyncSession(bind=engine) as session:
                 rows = (await session.execute(
                     select(Scan, Asset.ip_address).join(Asset)
-                    .where(Scan.id < before).order_by(Scan.id.desc()).limit(250)
+                    .where(Scan.id < before, *scope)
+                    .order_by(Scan.id.desc()).limit(250)
                 )).all()
             if not rows:
                 break

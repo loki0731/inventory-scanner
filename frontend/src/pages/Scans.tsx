@@ -3,13 +3,14 @@ import { api, downloadScanLog } from '../api/client';
 import { Asset, Scan } from '../types';
 import { useAccess } from '../auth/access';
 import { useReload } from '../hooks/useReload';
-import { collectedScanStatuses, fmt, duration, formatSchedule, formatStatus, isCollectedScan, statusClass } from '../utils/format';
+import { collectedScanStatuses, fmt, duration, formatStatus, statusClass } from '../utils/format';
 import { Empty } from '../components/common/Empty';
 import { Modal } from '../components/common/Modal';
 import { Pagination } from '../components/common/Pagination';
 import { TaskEditor } from '../components/scans/TaskEditor';
 import { TaskList } from '../components/scans/TaskList';
 import { TargetModal } from '../components/scans/TargetModal';
+import { BulkScanResults } from '../components/scans/BulkScanResults';
 
 const LIMIT = 25;
 
@@ -20,7 +21,6 @@ export function Scans() {
   const [tab, setTab] = useState<'tasks' | 'runs' | 'schedules'>('tasks');
   const [rows, setRows] = useState<Scan[]>([]);
   const [running, setRunning] = useState<Scan[]>([]);
-  const [schedules, setSchedules] = useState<Asset[]>([]);
   const [status, setStatus] = useState('');
   const [offset, setOffset] = useState(0);
   const [total, setTotal] = useState(0);
@@ -29,43 +29,32 @@ export function Scans() {
   const [selectedTask, setSelectedTask] = useState<number>();
   const [taskListKey, setTaskListKey] = useState(0);
   const [cancelPending, setCancelPending] = useState<number[]>([]);
-  const [details, setDetails] = useState<number>();
+  const [selectedRun, setSelectedRun] = useState<Scan>();
+  const [selectedBatch, setSelectedBatch] = useState<number>();
   const [modal, setModal] = useState<'run' | 'bulk' | 'schedule'>();
   const [editSchedule, setEditSchedule] = useState<Asset>();
   const [reload, bump] = useReload();
 
   useEffect(() => {
-    if (tab === 'tasks') return;
+    if (tab !== 'runs') return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const params = new URLSearchParams({ limit: String(LIMIT), offset: String(offset) });
-    if (tab === 'runs') {
-      params.set('status_group', 'collected');
-      if (status) params.set('status', status);
-    }
-    if (tab === 'schedules') params.set('scheduled', 'true');
+    const params = new URLSearchParams({ limit: String(LIMIT), offset: String(offset), status_group: 'collected', individual: 'true' });
+    if (status) params.set('status', status);
     const load = async () => {
       try {
-        if (tab === 'runs') {
-          const [result, active] = await Promise.all([
-            api<{ items: Scan[]; total: number }>(`/scans?${params}`),
-            api<{ items: Scan[] }>('/scans?status_group=active&limit=25'),
-          ]);
-          if (disposed) return;
-          setRows(result.items.filter((scan) => isCollectedScan(scan.status)));
-          setRunning(active.items);
-          setTotal(result.total);
-        } else {
-          const result = await api<{ items: Asset[]; total: number }>(`/assets?${params}`);
-          if (disposed) return;
-          setSchedules(result.items);
-          setTotal(result.total);
-          if (!result.items.length && offset) setOffset(Math.max(0, Math.floor((result.total - 1) / LIMIT) * LIMIT));
-        }
+        const [result, active] = await Promise.all([
+          api<{ items: Scan[]; total: number }>(`/scans?${params}`),
+          api<{ items: Scan[] }>('/scans?individual=true&status_group=active&limit=25'),
+        ]);
+        if (disposed) return;
+        setRows(result.items);
+        setRunning(active.items);
+        setTotal(result.total);
       } catch (error) {
         if (!disposed) setErr((error as Error).message);
       } finally {
-        if (!disposed && tab === 'runs') timer = setTimeout(load, 2000);
+        if (!disposed) timer = setTimeout(load, 2000);
       }
     };
 
@@ -76,6 +65,7 @@ export function Scans() {
   function switchTab(next: 'tasks' | 'runs' | 'schedules') {
     if (next === tab) return;
     setTab(next);
+    setSelectedTask(undefined);
     setOffset(0);
     setTotal(0);
   }
@@ -115,7 +105,9 @@ export function Scans() {
     }
   }
 
-  const selectedRun = rows.find((row) => row.id === details);
+  function openScan(id: number) {
+    void api<Scan>(`/scans/${id}`).then(setSelectedRun).catch((error: Error) => setErr(error.message));
+  }
   return (
     <>
       <div className="page-head">
@@ -135,7 +127,7 @@ export function Scans() {
           <div className="workspace-switch" aria-label="Task view">
             <button aria-pressed={tab === 'tasks'} onClick={() => switchTab('tasks')}>Tasks</button>
             <button aria-pressed={tab === 'runs'} onClick={() => switchTab('runs')}>Individual runs</button>
-            {canAssets && <button aria-pressed={tab === 'schedules'} onClick={() => switchTab('schedules')}>Schedules</button>}
+            <button aria-pressed={tab === 'schedules'} onClick={() => switchTab('schedules')}>Schedules</button>
           </div>
           {tab === 'runs' && <button onClick={() => downloadScanLog().catch((e) => setErr(e.message))}>Download scan log</button>}
           {tab === 'runs' && <select aria-label="Filter by status" value={status} onChange={(e) => { setStatus(e.target.value); setOffset(0); }}>
@@ -143,8 +135,11 @@ export function Scans() {
             {collectedScanStatuses.map((value) => <option key={value} value={value}>{formatStatus(value)}</option>)}
           </select>}
         </div>
-        {tab === 'tasks' ? <TaskList key={taskListKey} refresh={reload} selectedId={selectedTask} onSelect={setSelectedTask} onChange={bump} /> : <>
-        {tab === 'runs' && canScan && running.length > 0 && <details className="active-scans">
+        {tab !== 'runs' ? <TaskList key={`${tab}:${taskListKey}`} refresh={reload} selectedId={selectedTask}
+          onSelect={setSelectedTask} onChange={bump} scheduled={tab === 'schedules'} onScan={openScan} onBatch={setSelectedBatch}
+          onEditSchedule={canManageAssets ? (asset) => { setEditSchedule(asset); setModal('schedule'); } : undefined}
+          onRemoveSchedule={canManageAssets ? removeSchedule : undefined} /> : <>
+        {canScan && running.length > 0 && <details className="active-scans">
           <summary>Active scans ({running.length})</summary>
           {running.map((scan) => <div key={scan.id}>
             <span>#{scan.id} · {scan.target_hostname || scan.target_ip || `Asset #${scan.asset_id}`}</span>
@@ -153,13 +148,12 @@ export function Scans() {
           </div>)}
         </details>}
         <div className="table-wrap workspace-table">
-          {tab === 'runs' ? (
-            <table className="compact-table">
+          <table className="compact-table">
               <thead><tr><th>Run</th><th>Target</th><th>Status</th><th>Started</th><th>Duration</th><th>Software</th></tr></thead>
               <tbody>
                 {rows.map((run) => (
                   <tr key={run.id}>
-                    <td><button className="table-link" onClick={() => setDetails(run.id)}>#{run.id}</button></td>
+                    <td><button className="table-link" onClick={() => setSelectedRun(run)}>#{run.id}</button></td>
                     <td>{run.target_hostname || run.target_ip || `Asset #${run.asset_id}`}
                       {run.target_hostname && run.target_ip !== run.target_hostname && <small className="cell-meta">{run.target_ip}</small>}
                     </td>
@@ -169,27 +163,7 @@ export function Scans() {
                 ))}
                 {!rows.length && <tr><td colSpan={6}><Empty text="No collected runs" /></td></tr>}
               </tbody>
-            </table>
-          ) : (
-            <table className="compact-table">
-              <thead><tr><th>Target</th><th>Projects</th><th>Weekly schedule</th><th>Status</th><th aria-label="Actions" /></tr></thead>
-              <tbody>
-                {schedules.map((asset) => (
-                  <tr key={asset.id}>
-                    <td>{asset.hostname}{asset.ip_address !== asset.hostname && <small className="cell-meta">{asset.ip_address}</small>}</td>
-                    <td>{asset.projects.join(', ') || '—'}</td>
-                    <td>{formatSchedule(asset.schedule)}</td>
-                    <td><span className={statusClass(asset.enabled ? 'SUCCESS' : undefined)}>{asset.enabled ? 'Enabled' : 'Paused'}</span></td>
-                    <td>{canManageAssets && <div className="compact-actions">
-                      <button onClick={() => { setEditSchedule(asset); setModal('schedule'); }}>Edit</button>
-                      <button className="danger-text" onClick={() => removeSchedule(asset)}>Remove</button>
-                    </div>}</td>
-                  </tr>
-                ))}
-                {!schedules.length && <tr><td colSpan={5}><Empty text="No weekly schedules" /></td></tr>}
-              </tbody>
-            </table>
-          )}
+          </table>
         </div>
         <Pagination offset={offset} limit={LIMIT} total={total} onPage={setOffset} />
         </>}
@@ -201,7 +175,7 @@ export function Scans() {
           if (id !== undefined) showTask(id);
           else { setNotice('Schedule saved.'); bump(); }
         }} />}
-      {selectedRun && <Modal title={`Scan #${selectedRun.id}`} onClose={() => setDetails(undefined)}>
+      {selectedRun && <Modal title={`Scan #${selectedRun.id}`} onClose={() => setSelectedRun(undefined)}>
         <div className="task-detail">
           <span className={statusClass(selectedRun.status)}>{formatStatus(selectedRun.status)}</span>
           <dl><dt>Started</dt><dd>{fmt(selectedRun.started_at)}</dd>
@@ -210,6 +184,7 @@ export function Scans() {
 
         </div>
       </Modal>}
+      {selectedBatch !== undefined && <BulkScanResults batchId={selectedBatch} onClose={() => setSelectedBatch(undefined)} />}
     </>
   );
 }

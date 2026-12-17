@@ -192,7 +192,7 @@ export function SoftwareInventory() {
   }
   function renderCell(row: Row, key: string) {
     const value = row[key];
-    if (key === 'hostname' && row.asset_id && canReadAssets) return <Link to={'/inventory/' + row.asset_id}>{valueText(value)}</Link>;
+    if (key === 'hostname' && row.asset_id && canReadAssets) return <Link to={`/assets/${row.asset_id}/inventory`}>{valueText(value)}</Link>;
     if (key === 'name' && typeof value === 'string' && !productId) {
       const id = view === 'products' ? row.id : stringValue(row.product_id);
       if (id) return <button type="button" className="registry-link" onClick={() => navigateScope('product', id)}>{value}</button>;

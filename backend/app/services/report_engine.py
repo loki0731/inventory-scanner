@@ -66,6 +66,7 @@ def snapshot_assets():
         scans.c.asset_id == a.c.id, scans.c.status == "SUCCESS",
         scans.c.profile.in_(["full_inventory", "software_inventory"]),
     ).correlate(a).scalar_subquery()
+    last_inventory = case((a.c.platform == "windows", func.coalesce(a.c.last_scan_at, successful)), else_=successful)
     complete = and_(a.c.last_scan_status == "SUCCESS", func.jsonb_extract_path_text(payload, "complete") == "true",
                     latest.c.collected_at >= func.now() - func.make_interval(0, 0, 0, 0, 0, 0, a.c.scan_interval))
     return select(
@@ -81,7 +82,7 @@ def snapshot_assets():
         macs.label("macs"), addresses.label("addresses"), interfaces.label("interfaces"),
         sources.label("inventory_sources"), func.jsonb_extract_path(payload, "coverage").label("raw_coverage"),
         first_seen.label("asset_first_seen"), latest.c.collected_at.label("asset_last_seen"),
-        successful.label("last_success"),
+        last_inventory.label("last_success"),
         complete.label("complete_current"),
     ).select_from(a.outerjoin(latest, true())).where(a.c.pending_discovery.is_(False)).subquery("report_assets")
 

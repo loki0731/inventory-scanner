@@ -93,7 +93,7 @@ def identifier(*fields):
     return func.md5(cast(func.jsonb_build_array(*(func.lower(field) for field in fields)), Text))
 
 
-def inventory_base(history=False):
+def inventory_base(history=False, *, asset_dates=False):
     table = changes if history else installations
     product_alias, vendor_alias = aliases.alias("product_alias"), aliases.alias("vendor_alias")
     name = func.coalesce(product_alias.c.normalized, table.c.base_name)
@@ -130,9 +130,17 @@ def inventory_base(history=False):
         freshness = case((status == "REMOVED", "removed"),
                          (or_(status == "STALE", table.c.last_seen < age_limit), "outdated"),
                          else_="current")
+        # A partial Windows collection can confirm presence even when its source cannot confirm absence.
+        windows_inventory = case(
+            (table.c.status == "PRESENT", func.greatest(table.c.last_successful_inventory, table.c.observed_at)),
+            else_=func.coalesce(table.c.last_successful_inventory, table.c.last_seen),
+        )
+        if asset_dates:
+            windows_inventory = func.coalesce(asset.c.last_scan_at, windows_inventory)
+        last_inventory = case((asset.c.platform == "windows", windows_inventory), else_=table.c.last_successful_inventory)
         fields += [func.concat(table.c.asset_id, ":", table.c.key).label("id"),
                    table.c.path, table.c.original_version, table.c.installation_date, table.c.first_seen,
-                   table.c.last_seen, table.c.last_successful_inventory, table.c.details,
+                   table.c.last_seen, last_inventory.label("last_successful_inventory"), table.c.details,
                    status.label("status"), freshness.label("freshness")]
     return select(*fields).select_from(source).where(asset.c.pending_discovery.is_(False)).subquery("software_rows")
 
@@ -214,7 +222,7 @@ def membership(columns, definition):
 
 
 def filtered_rows(selection, definition=None):
-    rows = inventory_base(selection.view == "changes")
+    rows = inventory_base(selection.view == "changes", asset_dates=selection.view == "assets")
     columns = rows.c
     filters = [rule_predicate(columns, rule) for rule in selection.rules]
     if selection.active_only and "status" in columns and not any(r.field == "status" for r in selection.rules):

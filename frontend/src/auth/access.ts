@@ -20,7 +20,6 @@ export const sections = [
   { path: '/projects', title: 'Projects', icon: 'projects.png', permission: 'projects:read' },
   { path: '/credentials', title: 'Credentials', icon: 'credentials.png', permission: 'credentials:read' },
   { path: '/scans', title: 'Scan Tasks', icon: 'scan-tasks.png', permission: 'scans:read' },
-  { path: '/inventory', title: 'Inventory', icon: 'inventory.png', permission: 'inventory:read' },
   { path: '/software', title: 'Software Inventory', icon: 'software-inventory.png', permission: 'inventory:read' },
   { path: '/reports', title: 'Report Builder', icon: 'report-builder.png', permission: 'exports:read' },
   { path: '/audit', title: 'Audit Log', icon: 'audit-log.png', permission: 'audit:read' },
