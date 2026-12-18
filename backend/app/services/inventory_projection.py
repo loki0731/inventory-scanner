@@ -10,6 +10,15 @@ from app.services.software_aggregation import consolidate_software
 def software_document(row: Software) -> dict:
     observation = row.observation or {}
     evidence = row.evidence or {}
+    install_path = evidence.get("install_location") or (evidence.get("path") if row.source != "registry" else None)
+    if row.source == "registry" and not install_path and not observation.get("multiple_versions"):
+        locations = {
+            (item.get("evidence") or {}).get("install_location")
+            for item in observation.get("observations") or []
+            if item.get("version") == row.version
+        } - {None, ""}
+        if len(locations) == 1:
+            install_path = locations.pop()
     return {
         "asset_id": row.asset_id, "software_id": row.id,
         "raw_name": observation.get("raw_name"),
@@ -29,7 +38,7 @@ def software_document(row: Software) -> dict:
         "release": evidence.get("release"),
         "repository": evidence.get("repository"),
         "build": evidence.get("file_version"),
-        "install_path": evidence.get("install_location") or (evidence.get("path") if row.source != "registry" else None),
+        "install_path": install_path,
         "installed_at": str(evidence["install_date"]) if evidence.get("install_date") else None,
         "first_seen": row.first_seen, "last_seen": row.last_seen,
         "updated_at": row.inventory_updated_at,

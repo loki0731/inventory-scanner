@@ -271,6 +271,18 @@ def consolidate_software(rows: list[dict]) -> list[dict]:
                     merged[field] = observed[field] if observed else None
                     if observed:
                         field_sources[field] = {"source": observed["source"], "reason": "First observation with a value"}
+            if not merged.get("install_path"):
+                locations = {
+                    row["install_path"]: row["source"]
+                    for _, _, row, _ in ranked
+                    if row.get("install_path") and row["source"] in {"registry", "msi"}
+                    and row.get("observation_status") != "STALE"
+                    and version_key(row["version"]) == version_key(best["version"])
+                }
+                if len(locations) == 1:
+                    location, source = locations.popitem()
+                    merged["install_path"] = location
+                    field_sources["install_path"] = {"source": source, "reason": "Matching installer observation"}
             if architecture == "unknown":
                 observed = next(
                     ((arch, row["source"]) for _, arch, row, _ in ranked if arch != "unknown" and row["source"] != "service"),

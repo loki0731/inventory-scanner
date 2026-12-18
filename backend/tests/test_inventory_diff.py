@@ -25,3 +25,17 @@ def test_normalize_deduplicates():
     ])
     payload = normalize(raw)
     assert len(payload["software"]) == 1
+
+
+def test_consolidation_preserves_matching_registry_install_location():
+    from app.services.software_aggregation import consolidate_software
+
+    msi = {"name": "Example App", "source": "msi", "ecosystem": "windows", "version": "1.0"}
+    registry = {**msi, "source": "registry", "install_path": r"C:\Program Files\Example"}
+    consolidated = consolidate_software([msi, registry])
+    assert len(consolidated) == 1
+    assert consolidated[0]["install_path"] == registry["install_path"]
+    assert consolidated[0]["field_sources"]["install_path"]["source"] == "registry"
+
+    stale = consolidate_software([msi, {**registry, "observation_status": "STALE"}])
+    assert not stale[0].get("install_path")

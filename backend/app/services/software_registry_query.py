@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import (BigInteger, Date, Numeric, Text, and_, case, cast, distinct, exists, false, func, literal, not_, or_, select, true, tuple_)
 from sqlalchemy.dialects.postgresql import ARRAY, INET, JSONB, array
 
-from app.db.models import Asset, ScanTaskRun, ScanTaskTarget
+from app.db.models import Asset, InventorySnapshot, ScanTaskRun, ScanTaskTarget
 from app.db.software_registry import aliases, changes, groups, installations
 from app.services.software_registry_projection import normalize
 
@@ -387,11 +387,45 @@ async def asset_group_labels(db, asset_ids):
     rows = (await db.execute(select(c.asset_id, *predicates).where(
         c.asset_id.in_(asset_ids)
     ).group_by(c.asset_id))).mappings()
+    rows = rows.all()
+    database_groups = [group for group in definitions if group["name"].startswith("DB · ")]
+    candidates = [row["asset_id"] for row in rows if any(
+        row[f"current_{group['id']}"] for group in database_groups
+    )]
+    running_services = {}
+    if candidates:
+        snapshots = (await db.execute(
+            select(InventorySnapshot.asset_id, InventorySnapshot.payload["coverage"], InventorySnapshot.payload["services"])
+            .where(InventorySnapshot.asset_id.in_(candidates))
+            .distinct(InventorySnapshot.asset_id)
+            .order_by(InventorySnapshot.asset_id, InventorySnapshot.id.desc())
+        )).all()
+        for asset_id, coverage, services in snapshots:
+            if (coverage or {}).get("service", {}).get("status") not in {"SUCCESS", "PARTIAL"}:
+                continue
+            running_services[asset_id] = {
+                name.strip().casefold()
+                for service in services or []
+                if (service.get("state") or "").strip().casefold() == "running"
+                for name in (service.get("name"), service.get("display_name")) if name
+            }
+
+    def visible(group, row):
+        if not group["name"].startswith("DB · "):
+            return row[f"match_{group['id']}"]
+        if not row[f"current_{group['id']}"]:
+            return False
+        names = {group["name"].removeprefix("DB · ").strip().casefold()}
+        for rule in group["definition"].get("rules", []):
+            if rule["field"] == "name" and rule["operator"] == "equals" and not rule.get("exclude"):
+                names.update(value.strip().casefold() for value in rule["values"])
+        return bool(names & running_services.get(row["asset_id"], set()))
+
     return {
         row["asset_id"]: [
             {"id": group["id"], "name": group["name"], "color": group["color"],
              "stale": not row[f"current_{group['id']}"]}
-            for group in definitions if row[f"match_{group['id']}"]
+            for group in definitions if visible(group, row)
         ] for row in rows
     }
 

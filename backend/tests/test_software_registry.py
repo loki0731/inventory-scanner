@@ -25,21 +25,24 @@ REPORT = "/api/v1/exports/inventory/software/registry"
 pytestmark = requires_postgres
 
 
-async def host(postgres, name, project, segment):
+async def host(postgres, name, project, segment, platform="windows"):
     async with postgres[0].begin() as db:
-        item = Asset(hostname=name, ip_address="192.0.2.1", platform="windows", projects=[project],
+        item = Asset(hostname=name, ip_address="192.0.2.1", platform=platform, projects=[project],
                      tags=["Workstations"], segment=segment)
         db.add(item)
         await db.flush()
         return item.id
 
 
-async def scan(monkeypatch, asset, packages=None, status="SUCCESS", source="registry", os="Windows 10"):
+async def scan(monkeypatch, asset, packages=None, status="SUCCESS", source="registry", os="Windows 10", services=None, platform="windows"):
     data = RawInventory()
-    data.system.platform = "windows"
+    data.system.platform = platform
     data.system.os_name = os
     data.coverage[source] = {"status": "FAILED" if status in {"FAILED", "PARTIAL_SUCCESS"} else
                             "SUCCESS" if packages else "EMPTY"}
+    if services is not None:
+        data.services = services
+        data.coverage["service"] = {"status": "SUCCESS" if services else "EMPTY"}
     for name, version, publisher in packages or []:
         data.software.append(SoftwareItem(name, version, vendor=publisher, source=source, architecture="x64"))
 
@@ -155,7 +158,7 @@ async def test_static_dynamic_group_aliases_and_copy(client, postgres, monkeypat
     assert (await client.delete(BASE + "/aliases", params={"kind": "vendor", "original": "Google"})).status_code == 204
 
 
-async def test_database_server_group_labels_require_installed_server_software(client, postgres, monkeypatch):
+async def test_database_server_group_labels_require_running_server_software(client, postgres, monkeypatch):
     from app.db.models import DatabaseProductCatalog
     from sqlalchemy import select
 
@@ -170,12 +173,23 @@ async def test_database_server_group_labels_require_installed_server_software(cl
         ("MySQL Workbench", "1.0", "Example"),
         ("Firebird Embedded", "1.0", "Example"),
         ("Firebird", "1.0", "Example"),
+    ], services=[
+        {"display_name": "PostgreSQL", "state": "Stopped"},
+        {"display_name": "MySQL Server", "state": "Running"},
+        {"display_name": "Firebird Embedded", "state": "Running"},
     ])
     result = await client.get(f"/api/v1/assets/{asset}")
     assert result.status_code == 200
-    assert {label["name"] for label in result.json()["software_labels"]} == {
-        "DB · PostgreSQL", "DB · MySQL Server",
-    }
+    assert {label["name"] for label in result.json()["software_labels"]} == {"DB · MySQL Server"}
+
+    await scan(monkeypatch, asset, [("MySQL Server", "1.0", "Example")], services=[])
+    result = await client.get(f"/api/v1/assets/{asset}")
+    assert not result.json()["software_labels"]
+
+    linux = await host(postgres, "linux-fixture", "Test", "default", platform="linux")
+    await scan(monkeypatch, linux, [("postgresql-server", "1.0", "Example")], source="rpm", platform="linux", os="Linux")
+    result = await client.get(f"/api/v1/assets/{linux}")
+    assert not result.json()["software_labels"]
 
     portable = await host(postgres, "portable-fixture", "Test", "default")
     await scan(monkeypatch, portable, [("Firebird Server", "1.0", "Example")], source="user_app")
