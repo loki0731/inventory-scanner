@@ -4,6 +4,7 @@ import { api, downloadExport } from '../api/client';
 import { Asset, InventoryHistoryEvent, InventoryPayload } from '../types';
 import { useAccess } from '../auth/access';
 import { AssetModal } from '../components/assets/AssetModal';
+import { AssetScripts } from '../components/assets/AssetScripts';
 import { SoftwareLabels } from '../components/assets/SoftwareLabels';
 import { Changes } from '../components/inventory/Changes';
 import { InventoryTable } from '../components/inventory/InventoryTable';
@@ -15,7 +16,7 @@ import { fmt, formatSchedule, formatStatus, isCollectedScan, statusClass } from 
 
 const tabs = [
   ['overview', 'Overview'], ['software', 'Applications'], ['other-software', 'Other software'],
-  ['users', 'Users'], ['updates', 'Updates'], ['components', 'OS components'], ['changes', 'Changes'],
+  ['users', 'Users'], ['updates', 'Updates'], ['components', 'OS components'], ['scripts', 'Scripts'], ['changes', 'Changes'],
 ] as const;
 type Tab = typeof tabs[number][0];
 type HostData = { asset: Asset; payload: InventoryPayload; history: InventoryHistoryEvent[] };
@@ -214,6 +215,7 @@ export function AssetInventory() {
           rows={(host.payload.updates || []).map((item) => [item.kb, item.description, item.installed_on])}
           empty="No updates recorded for this inventory" />}
         {tab === 'components' && <Components payload={host.payload} />}
+        {tab === 'scripts' && <AssetScripts key={host.asset.id} assetId={host.asset.id} />}
         {tab === 'changes' && <>
           <div className="list-toolbar"><Link to={'/software?view=changes&asset=' + host.asset.id}>View software history</Link></div>
           <Changes events={host.history} />

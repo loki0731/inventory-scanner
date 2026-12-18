@@ -711,3 +711,14 @@ a.dashboard-row:hover .dashboard-row-label strong{color:var(--accent-soft-text)}
 .dashboard-template-form,.dashboard-template-form>label{display:grid;gap:8px}
 .dashboard-template-form fieldset{margin:0;padding:8px 12px;border:1px solid var(--border);border-radius:8px}
 .dashboard-template-widget{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:44px}
+
+.asset-scripts{padding:0 14px 14px;min-width:0}
+.asset-script,.asset-script-result{border:1px solid var(--surface-divider);border-radius:8px;margin:8px 0;overflow:hidden}
+.asset-script>summary,.asset-script-result>summary{cursor:pointer;padding:12px;overflow-wrap:anywhere}
+.asset-script>summary>*+*,.asset-script-result>summary>*+*{margin-left:10px}
+.asset-script-body{padding:0 12px 12px;min-width:0}
+.asset-script-code>summary{cursor:pointer;padding:8px 0}
+.asset-script-body pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;overflow:auto;background:var(--panel-alt);border:1px solid var(--surface-divider);border-radius:6px;padding:12px;margin:8px 0}
+.asset-script-body h4{margin:12px 0 4px}
+.script-form{border:1px solid var(--surface-divider);border-radius:8px;margin:8px 0}
+.script-form textarea{font-family:monospace}

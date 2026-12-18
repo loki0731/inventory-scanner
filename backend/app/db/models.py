@@ -277,3 +277,28 @@ class DatabaseProductCatalog(Base):
     product_name: Mapped[str] = mapped_column(String(255), primary_key=True)
     publisher: Mapped[str] = mapped_column(String(255))
     description: Mapped[str] = mapped_column(Text)
+
+
+class AssetScript(Base):
+    __tablename__ = "asset_scripts"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    language: Mapped[str] = mapped_column(String(32))
+    script_text: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class AssetScriptResult(Base):
+    __tablename__ = "asset_script_results"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    script_id: Mapped[int] = mapped_column(ForeignKey("asset_scripts.id", ondelete="CASCADE"), index=True)
+    source: Mapped[str] = mapped_column(String(160))
+    status: Mapped[str] = mapped_column(String(32))
+    exit_code: Mapped[int | None] = mapped_column(Integer)
+    stdout: Mapped[str] = mapped_column(Text)
+    stderr: Mapped[str] = mapped_column(Text)
+    executed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

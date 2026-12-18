@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.accounts import access_router, auth_router
 from app.api.assets import router as assets_router
+from app.api.asset_scripts import router as asset_scripts_router
 from app.api.credentials import router as credentials_router
 from app.api.scans import router as scans_router
 from app.api.scan_tasks import router as scan_tasks_router
@@ -70,6 +71,7 @@ routers = [
     auth_router,
     access_router,
     assets_router,
+    asset_scripts_router,
     credentials_router,
     scans_router,
     scan_tasks_router,
