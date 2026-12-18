@@ -15,7 +15,9 @@ const outcomes = {
   UNSUPPORTED: ['Not supported on this host', ''],
 } as const;
 
-export function Users({ users, windows }: { users?: InventoryPayload['users']; windows: boolean }) {
+export function Users({ users, windows, onExport }: {
+  users?: InventoryPayload['users']; windows: boolean; onExport?: () => void;
+}) {
   const [query, setQuery] = useState('');
   const [offset, setOffset] = useState(0);
   if (!users) return <Empty text="Run a full inventory scan to collect users" />;
@@ -30,11 +32,17 @@ export function Users({ users, windows }: { users?: InventoryPayload['users']; w
         {users.collected_at && <span className="muted">Collected {fmt(users.collected_at)}</span>}
         {users.retained && <span className="muted">Includes previously collected users</span>}
       </div>
-      {users.items.length > 0 && <input type="search" aria-label="Search users" placeholder="Search users"
-        value={query} onChange={(event) => { setQuery(event.target.value); setOffset(0); }} />}
+      <div className="users-toolbar-controls">
+        {users.items.length > 0 && <input type="search" aria-label="Search users" placeholder="Search users"
+          value={query} onChange={(event) => { setQuery(event.target.value); setOffset(0); }} />}
+        {onExport && <button type="button" className="users-export-button" onClick={onExport}>
+          <span aria-hidden="true">↓</span> Export users
+        </button>}
+      </div>
     </div>
     <InventoryTable headers={windows ? ['Username', 'Account type', 'SID', 'Status'] : ['Username', 'Account type', 'UID', 'GID', 'Login shell']}
-      rows={matches.slice(offset, offset + LIMIT).map((user) => windows ? [
+      page={{ offset, limit: LIMIT, reset: () => setOffset(0) }}
+      rows={matches.map((user) => windows ? [
         user.name, user.account_type === 'domain' ? 'Domain' : 'Local', user.sid ? <code>{user.sid}</code> : null,
         user.enabled == null ? null : <span className={statusClass(user.enabled ? 'SUCCESS' : 'NEVER_SCANNED')}>
           {user.enabled ? 'Enabled' : 'Disabled'}

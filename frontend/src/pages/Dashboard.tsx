@@ -57,7 +57,7 @@ function DashboardWorkspace({ storageKey }: { storageKey: string }) {
   const assets = useQuery({ queryKey: ['dashboard-assets'], enabled: canAssets && active.widgets.includes('assets'),
     queryFn: ({ signal }) => api<{ items: Asset[] }>('/assets?limit=6', { signal }) });
   const scans = useQuery({ queryKey: ['dashboard-scan-tasks'], enabled: canScans && active.widgets.includes('scans'),
-    queryFn: ({ signal }) => api<{ items: ScanWorkspaceEntry[] }>('/scan-tasks/workspace?limit=6', { signal }),
+    queryFn: ({ signal }) => api<{ items: ScanWorkspaceEntry[] }>('/scan-tasks/workspace?limit=6&include_individual=false', { signal }),
     refetchInterval: 5000 });
 
   const metrics = overview.data ? [

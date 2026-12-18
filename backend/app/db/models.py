@@ -262,3 +262,18 @@ class AdministratorSetup(Base):
     __table_args__ = (CheckConstraint("id = 1", name="ck_administrator_setup_singleton"),)
     id: Mapped[int] = mapped_column(primary_key=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class SecurityProductCatalog(Base):
+    __tablename__ = "security_product_catalog"
+
+    product_name: Mapped[str] = mapped_column(String(255), primary_key=True)
+    vendor: Mapped[str] = mapped_column(String(255), primary_key=True)
+
+
+class DatabaseProductCatalog(Base):
+    __tablename__ = "database_product_catalog"
+
+    product_name: Mapped[str] = mapped_column(String(255), primary_key=True)
+    publisher: Mapped[str] = mapped_column(String(255))
+    description: Mapped[str] = mapped_column(Text)

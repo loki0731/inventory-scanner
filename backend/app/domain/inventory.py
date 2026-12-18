@@ -69,6 +69,7 @@ class SystemInfo:
     serial_number: str | None = None
     uptime_seconds: int | None = None
     network_interfaces: list[dict] = field(default_factory=list)
+    storage_devices: list[dict] | None = None
 
 
 @dataclass
@@ -90,6 +91,7 @@ class SoftwareItem:
 
 @dataclass
 class RawInventory:
+    application_sources: tuple[str, ...] | None = None
     portable_paths: list[str] = field(default_factory=list)
     system: SystemInfo = field(default_factory=SystemInfo)
     software: list[SoftwareItem] = field(default_factory=list)

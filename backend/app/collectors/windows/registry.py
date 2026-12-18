@@ -50,13 +50,15 @@ $ErrorActionPreference='SilentlyContinue'
 $paths = @(
     'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
     'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
-    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKCU:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
 )
 try {
     Get-ChildItem 'registry::HKEY_USERS' -ErrorAction Stop |
         Where-Object { $_.Name -notmatch '_Classes$' } |
         ForEach-Object {
             $paths += "registry::$($_.Name)\Software\Microsoft\Windows\CurrentVersion\Uninstall\*"
+            $paths += "registry::$($_.Name)\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
         }
 } catch {}
 

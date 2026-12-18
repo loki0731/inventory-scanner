@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from datetime import date
 import ipaddress
 
-from sqlalchemy import (BigInteger, Date, Numeric, Text, and_, case, cast, distinct, exists, false,
+from sqlalchemy import (BigInteger, Boolean, Date, DateTime, Numeric, Text, and_, case, cast, distinct, exists, false,
                         func, literal, not_, or_, select, true, tuple_, union_all)
 from sqlalchemy.dialects.postgresql import ARRAY, INET, JSONB, array
 
@@ -43,6 +43,9 @@ def snapshot_assets():
     payload = cast(latest.c.payload, JSONB)
     os = func.jsonb_extract_path(payload, "asset", "os")
     system = func.jsonb_extract_path(payload, "system")
+    users = func.jsonb_extract_path(payload, "users")
+    legacy_users = func.jsonb_extract_path(payload, "local_users")
+    user_inventory = case((func.jsonb_typeof(users) == "object", users), else_=legacy_users)
     cpu = func.jsonb_extract_path_text(system, "cpu")
     threads = func.substring(cpu, r"\(([0-9]{1,6}) logical cores\)$")
     interfaces = json_array(func.jsonb_extract_path(payload, "network", "interfaces"))
@@ -80,6 +83,7 @@ def snapshot_assets():
         func.jsonb_extract_path_text(system, "uptime_seconds").cast(BigInteger).label("uptime_seconds"),
         (select(func.min(mac)).correlate(latest).scalar_subquery()).label("mac"),
         macs.label("macs"), addresses.label("addresses"), interfaces.label("interfaces"),
+        user_inventory.label("user_inventory"),
         sources.label("inventory_sources"), func.jsonb_extract_path(payload, "coverage").label("raw_coverage"),
         first_seen.label("asset_first_seen"), latest.c.collected_at.label("asset_last_seen"),
         last_inventory.label("last_success"),
@@ -304,7 +308,30 @@ class Dataset:
     group_key: str | None
 
 
-def audit_dataset(config):
+def preview_sort(columns, config, preview_order):
+    if preview_order is None:
+        return None
+    index, direction = preview_order
+    if index >= len(columns):
+        raise ValueError("Preview sort column is out of range")
+    field = FIELDS[config.columns[index].field] if index < len(config.columns) else None
+    column = columns[index]
+    if field and field.kind == "ip":
+        column = clean_ip(column)
+    elif field and field.kind == "version":
+        column = numeric_version(column)
+    return (column.desc() if direction == "desc" else column.asc()).nulls_last()
+
+
+def preview_group_direction(config, preview_order):
+    if preview_order is not None:
+        index, direction = preview_order
+        if index < len(config.columns) and config.columns[index].field == config.group_by:
+            return direction
+    return None
+
+
+def audit_dataset(config, preview_order=None):
     audit = audit_columns()
     selection = config.audit_query or AuditQuery()
     rows = select(*(column for column in audit if column.key not in {"details", "event_code", "actor_type"}),
@@ -314,8 +341,9 @@ def audit_dataset(config):
     display = [fields[FIELDS[column.field].key] for column in config.columns]
     headers = [column.label or FIELDS[column.field].label for column in config.columns]
     keys = [(sort.field, sort.direction) for sort in config.sorting if sort.field != config.group_by]
+    group_direction = preview_group_direction(config, preview_order)
     if config.group_by:
-        keys.insert(0, (config.group_by, "asc"))
+        keys.insert(0, (config.group_by, group_direction or "asc"))
         display.append(fields[FIELDS[config.group_by].key].label("_group"))
     ordered = []
     for field, direction in keys:
@@ -323,14 +351,17 @@ def audit_dataset(config):
         column = fields[definition.key]
         expression = clean_ip(column) if definition.kind == "ip" else column
         ordered.append((expression.asc() if direction == "asc" else expression.desc()).nulls_last())
+    preview = preview_sort(display[:len(config.columns)], config, preview_order)
+    if preview is not None and group_direction is None:
+        ordered.insert(int(bool(config.group_by)), preview)
     statement = select(*display).where(filter_expression(config.filters, {"audit": fields}, None, {"audit"}))
     return Dataset(statement.order_by(*ordered, *audit_order(fields, selection)), headers, display, None,
                    "_group" if config.group_by else None)
 
 
-async def build_dataset(db, config):
+async def build_dataset(db, config, *, preview_order=None):
     if config.data_source == "audit_log":
-        return audit_dataset(config)
+        return audit_dataset(config, preview_order)
     uses_groups = config.data_source == "software_groups" or "software.group" in {
         *(column.field for column in config.columns), *filter_fields(config.filters),
     }
@@ -371,6 +402,31 @@ async def build_dataset(db, config):
             table = select(a, a.asset_id.label("id")).where(filter_expression(config.filters, initial, related, domains))
             if source == "hardware":
                 table = table.where(or_(a.cpu.is_not(None), a.ram_bytes.is_not(None), a.uptime_seconds.is_not(None)))
+    elif source == "users":
+        user_list = json_array(func.jsonb_extract_path(a.user_inventory, "items"))
+        account = func.jsonb_array_elements(user_list).table_valued(
+            "value", with_ordinality="ordinal"
+        ).render_derived().lateral()
+        value = cast(account.c.value, JSONB)
+        username = func.jsonb_extract_path_text(value, "name")
+        users = select(
+            a,
+            username.label("username"),
+            func.coalesce(func.jsonb_extract_path_text(value, "account_type"), "local").label("account_type"),
+            cast(func.jsonb_extract_path_text(value, "enabled"), Boolean).label("user_enabled"),
+            func.jsonb_extract_path_text(value, "sid").label("user_sid"),
+            cast(func.jsonb_extract_path_text(value, "uid"), BigInteger).label("user_uid"),
+            cast(func.jsonb_extract_path_text(value, "gid"), BigInteger).label("user_gid"),
+            func.jsonb_extract_path_text(value, "shell").label("login_shell"),
+            func.jsonb_extract_path_text(a.user_inventory, "status").label("users_status"),
+            cast(func.jsonb_extract_path_text(a.user_inventory, "collected_at"), DateTime(timezone=True)).label("users_collected_at"),
+            func.coalesce(cast(func.jsonb_extract_path_text(a.user_inventory, "retained"), Boolean), false()).label("users_retained"),
+            func.concat(a.asset_id, ":", account.c.ordinal).label("id"),
+        ).select_from(assets.join(account, true())).where(
+            username.is_not(None), username != ""
+        ).subquery("report_users")
+        fields = {"asset": users.c, "user": users.c}
+        table = select(users).where(filter_expression(config.filters, fields, related, domains))
     elif source == "software_changes":
         rows = software_rows(definitions, history=True)
         predicate_ = filter_expression(config.filters, {**initial, "software": rows.c, "change": rows.c}, related, domains)
@@ -460,7 +516,10 @@ async def build_dataset(db, config):
     headers = [column.label or FIELDS[column.field].label for column in config.columns]
     order = []
     grouping = [config.group_by] if config.group_by else []
-    sorting = [(name, "asc") for name in grouping] + [(sort.field, sort.direction) for sort in config.sorting if sort.field not in grouping]
+    group_direction = preview_group_direction(config, preview_order)
+    sorting = [(name, group_direction or "asc") for name in grouping] + [
+        (sort.field, sort.direction) for sort in config.sorting if sort.field not in grouping
+    ]
     for field_id, direction in sorting:
         definition = FIELDS[field_id]
         column = dataset.c[definition.key]
@@ -471,6 +530,10 @@ async def build_dataset(db, config):
     if layout == "matrix":
         columns.extend(dataset.c[f"matrix_{index}"] for index in range(len(matrix_labels)))
         headers.extend(matrix_labels)
+    preview = preview_sort(columns, config, preview_order)
+    if preview is not None and group_direction is None:
+        group_field = FIELDS[config.group_by] if config.group_by else None
+        order.insert(0 if group_field is None else 2 if group_field.kind in {"ip", "version"} else 1, preview)
     group_key = None
     if config.group_by:
         key = FIELDS[config.group_by].key
@@ -555,4 +618,6 @@ async def dataset_stats(db, dataset):
                 {"installation_id": "installations", "product_id": "products", "vendor": "vendors"}[name]))
     counts = dict((await db.execute(select(*stats))).mappings().one())
     total = await db.scalar(select(func.count()).select_from(dataset.query.order_by(None).subquery()))
+    if "username" in c:
+        return {"rows": total, "assets": counts["assets"]}
     return {**dict.fromkeys(("assets", "installations", "products", "vendors"), 0), **counts, "rows": total}

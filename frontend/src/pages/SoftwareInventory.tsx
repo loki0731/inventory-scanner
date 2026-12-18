@@ -47,7 +47,8 @@ function RuleSummary({ group }: { group: Group }) {
       <div><dt>Created</dt><dd>{fmt(group.created_at)}</dd></div>
       <div><dt>Updated</dt><dd>{fmt(group.updated_at)}</dd></div>
       <div><dt>Manual products</dt><dd>{definition.products.length}</dd></div>
-      <div><dt>Manual vendors</dt><dd>{definition.vendors.length}</dd></div></dl>
+      <div><dt>Manual vendors</dt><dd>{definition.vendors.length}</dd></div>
+      <div><dt>Asset label</dt><dd>{definition.asset_label ? 'Enabled' : 'Disabled'}</dd></div></dl>
     {definition.type === 'dynamic' && <>
       <strong>Match {definition.logic === 'AND' ? 'all rules' : 'any rule'}</strong>
       <ul>{definition.rules.map((rule, index) => <li key={index}>
@@ -107,9 +108,10 @@ export function SoftwareInventory() {
     }),
   });
   const groupList = useQuery({
-    queryKey: ['software-registry', 'groups', query, offset, limit], enabled: groupMode,
+    queryKey: ['software-registry', 'groups', query, offset, limit, sort, descending], enabled: groupMode,
     queryFn: () => api<{ items: Group[]; total: number }>('/software/groups?' + new URLSearchParams({
-      q: query, offset: String(offset), limit: String(limit),
+      q: query, offset: String(offset), limit: String(limit), direction: descending ? 'desc' : 'asc',
+      ...(sort ? { sort } : {}),
     })),
   });
   const groupDetail = useQuery({
@@ -134,6 +136,10 @@ export function SoftwareInventory() {
       else next.set(key, String(value));
     }
     setParams(next);
+  }
+  function sortHeading(key: string, label = labels[key]) {
+    return <SortHeading key={key} label={label} direction={key === sort ? descending ? 'descending' : 'ascending' : undefined}
+      onClick={() => update({ sort: key, desc: key === sort && !descending ? '1' : undefined, offset: undefined }, false)} />;
   }
   function navigateScope(kind: 'product' | 'vendor' | 'group' | 'asset', id: string | number) {
     setSelected(new Set()); setDraftQuery(''); setDraftRules([]);
@@ -290,7 +296,7 @@ export function SoftwareInventory() {
           {groupList.data && <>
             <InventoryTable headers={[...(canManage ? [<PageSelection key="selection"
               items={groupList.data.items.map((row) => ({ id: row.id, label: row.name }))} selection={groupSelection} />] : []),
-              'Group', 'Description', 'Type', 'Updated']}
+              sortHeading('name', 'Group'), sortHeading('description', 'Description'), sortHeading('type', 'Type'), sortHeading('updated_at', 'Updated')]}
               rows={groupList.data.items.map((row) => [
                 ...(canManage ? [<ItemSelection item={{ id: row.id, label: row.name }} selection={groupSelection} />] : []),
                 <button type="button" className="registry-link" onClick={() => navigateScope('group', row.id)}>
@@ -312,9 +318,7 @@ export function SoftwareInventory() {
               headers={[<th key="selection"><input type="checkbox" aria-label="Select this page"
                 checked={!!pageIds.length && pageIds.every((id) => selected.has(id))}
                 onChange={(e) => chooseRows(pageIds, e.target.checked)} /></th>,
-                ...columns.map((key) => ['groups', 'old_value', 'new_value'].includes(key) ? labels[key] :
-                  <SortHeading key={key} label={labels[key]} direction={key === sort ? descending ? 'descending' : 'ascending' : undefined}
-                    onClick={() => update({ sort: key, desc: key === sort && !descending ? '1' : undefined, offset: undefined }, false)} />)]}
+                ...columns.map((key) => sortHeading(key))]}
               rows={items.map((row) => [<input type="checkbox" aria-label={'Select ' + valueText(row.name || row.hostname || row.vendor || row.id)}
                 checked={selected.has(row.id)} onChange={(e) => chooseRows([row.id], e.target.checked)} />,
                 ...columns.map((key) => renderCell(row, key))])} />

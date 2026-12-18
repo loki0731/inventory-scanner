@@ -4,6 +4,7 @@ import { api } from '../api/client';
 import { AuditEvent } from '../types';
 import { statusClass } from '../utils/format';
 import { Empty } from '../components/common/Empty';
+import { sortParams, useTableSort } from '../components/common/SortHeading';
 import { Pagination } from '../components/common/Pagination';
 
 const fields = [
@@ -15,7 +16,7 @@ const fields = [
 const limit = 25;
 const actorTypes = ['user', 'system', 'scheduler', 'service', 'unknown'];
 const columns = [
-  ['occurred_at', 'Time'], ['actor_name', 'Actor'], ['action', 'Action'], ['resource_type', 'Resource'], ['outcome', 'Outcome'],
+  ['occurred_at', 'Time'], ['actor_name', 'Actor'], ['action', 'Action'], ['resource', 'Resource'], ['outcome', 'Outcome'], ['id', 'Event'],
 ] as const;
 const dateFormat = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium' });
 const timeFormat = new Intl.DateTimeFormat('en-US', { timeStyle: 'medium' });
@@ -24,10 +25,10 @@ export function Audit() {
   const [values, setValues] = useState<Record<string, string>>({});
   const [applied, setApplied] = useState<Record<string, string>>({});
   const [offset, setOffset] = useState(0);
-  const [sort, setSort] = useState('occurred_at');
-  const [direction, setDirection] = useState('desc');
+  const { sort, heading } = useTableSort<(typeof columns)[number][0]>(
+    () => setOffset(0), { field: 'occurred_at', direction: 'descending' });
   const [expanded, setExpanded] = useState<AuditEvent['id']>();
-  const filters = { ...applied, sort, direction };
+  const filters = { ...applied, ...sortParams(sort) };
   const page = useQuery({
     queryKey: ['audit-events', filters, offset],
     queryFn: ({ signal }) => api<{ items: AuditEvent[]; total: number }>('/audit/events?' +
@@ -73,13 +74,7 @@ export function Audit() {
         <table className="audit-table">
           <colgroup><col className="audit-time-col" /><col className="audit-actor-col" /><col className="audit-action-col" />
             <col /><col className="audit-outcome-col" /><col className="audit-details-col" /></colgroup>
-          <thead><tr>{columns.map(([key, label]) => <th scope="col" key={key}
-            aria-sort={sort === key ? direction === 'asc' ? 'ascending' : 'descending' : undefined}>
-            <button type="button" className="audit-sort" onClick={() => {
-              setDirection(sort === key && direction === 'desc' ? 'asc' : 'desc');
-              setSort(key); setOffset(0);
-            }}>{label}<span aria-hidden="true">{sort === key ? direction === 'asc' ? '↑' : '↓' : '↕'}</span></button>
-          </th>)}<th scope="col">Event</th></tr></thead>
+          <thead><tr>{columns.map(([key, label]) => heading(key, label))}</tr></thead>
           <tbody>{rows.map((entry, index) => {
             const open = expanded === entry.id;
             const occurred = new Date(entry.occurred_at);

@@ -30,7 +30,7 @@ ALIASES = {
 }
 PRIORITY = {
     "msi": 0, "registry": 1, "appx": 2, "winget": 3, "chocolatey": 3,
-    "scoop": 3, "filesystem": 4, "service": 5,
+    "scoop": 3, "user_app": 3, "filesystem": 4, "service": 5,
 }
 ARCH_SUFFIX = re.compile(r"\s*\((64-bit|32-bit|64-разрядная|32-разрядная|x86-64|x64|x86|arm64|arm)(?:\s+edition)?\)$", re.I)
 ARCH_NAMES = {"64-bit": "x64", "32-bit": "x86", "64-разрядная": "x64", "32-разрядная": "x86", "x86-64": "x64"}

@@ -15,7 +15,7 @@ os.environ.setdefault("CREDENTIAL_ENCRYPTION_KEY", secrets.token_urlsafe(32) + "
 from app.core.logging import bind_context, configure_logging, event
 from app.core.config import settings
 from app.db.models import Asset, Credential
-from app.services.scan_service import ScanResult, collect_for_target
+from app.services.scan_service import ScanResult, collect_by_credential_platform, collect_for_target
 
 log = logging.getLogger(__name__)
 
@@ -53,9 +53,14 @@ async def _collect_job(client: httpx.AsyncClient, job: dict):
     path = "/" + str(scan_id)
     headers = {"Worker-Claim": job["claim"]}
     started = datetime.fromisoformat(job["started_at"])
-    collection = asyncio.create_task(collect_for_target(
-        asset, scan_id, started, job["profile"], asset.portable_paths, list(credentials), credentials,
-    ))
+    if job.get("automatic_platform"):
+        credential_types = {credential_id: credential.type for credential_id, (credential, _) in credentials.items()}
+        work = collect_by_credential_platform(
+            asset, scan_id, started, job["profile"], asset.portable_paths, list(credentials), credential_types, credentials,
+        )
+    else:
+        work = collect_for_target(asset, scan_id, started, job["profile"], asset.portable_paths, list(credentials), credentials)
+    collection = asyncio.create_task(work)
     heartbeat = asyncio.create_task(_heartbeat(client, path, headers, collection))
     try:
         budget = settings.scan_timeout * max(1, len(credentials) + 1)

@@ -14,8 +14,8 @@ from app.services.target_discovery import TargetSelection, parse_targets
 from app.core.auth import Principal, require_permission
 from app.db.database import get_session
 from app.db.models import Asset, Credential, Scan, ScanTask, ScanTaskRun, ScanTaskTarget, utcnow
-from app.schemas import AssetOut, BulkScanCreate, Label, WeeklySchedule
-from app.domain.task_credentials import task_credential_ids
+from app.schemas import AssetOut, BulkScanCreate, Label, Platform, WeeklySchedule
+from app.domain.task_credentials import credential_platform, task_credential_ids
 from app.services.audit import audit, changed
 from app.core.logging import bind_context, clean_text, operation_id
 from app.services.scan_diagnostics import diagnostic_line, reason_for
@@ -42,6 +42,7 @@ effective_status = case(
 
 class TaskConfiguration(BulkScanCreate):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
+    platform: Platform | None = None
     credential_id: int | None = Field(default=None, gt=0)
     credential_ids: list[Annotated[int, Field(gt=0)]] | None = None
     profile: Literal["full_inventory", "software_inventory", "connection_check", "discovery"] = "full_inventory"
@@ -114,13 +115,18 @@ async def start_run(db: AsyncSession, task: ScanTask, selection: TargetSelection
     if await task_has_active_run(db, task.id):
         raise HTTPException(409, "This task already has an active run")
 
-    await validate_credentials(db, ids, task.configuration["platform"])
-    config = BulkScanCreate.model_validate({**task.configuration, "credential_id": ids[0]})
+    platform = task.configuration.get("platform")
+    credential_platforms = await validate_credentials(db, ids, platform)
+    allowed_platforms = set(credential_platforms.values()) if platform is None else None
+    config = BulkScanCreate.model_validate({
+        **task.configuration, "platform": platform or credential_platforms[ids[0]], "credential_id": ids[0],
+    })
     correlation_id = operation_id()
     with bind_context(correlation_id=correlation_id, task_id=task.id):
         result = await queue_bulk_targets(db, config, selection.reachable, task_credential=True,
                                           scope="task_single" if len(selection.targets) == 1 else "task_target",
-                                          profile=task.configuration.get("profile", "full_inventory"))
+                                          profile=task.configuration.get("profile", "full_inventory"),
+                                          allowed_platforms=allowed_platforms)
     run = ScanTaskRun(task_id=task.id, name=task.name, configuration=task.configuration, correlation_id=correlation_id)
     db.add(run)
     await db.flush()
@@ -171,30 +177,67 @@ async def task_workspace(
     scheduled: bool = False,
     limit: Annotated[int, Query(ge=1, le=100)] = 25,
     offset: Annotated[int, Query(ge=0)] = 0,
+    sort: Literal["name", "type", "latest_at", "results"] | None = None,
+    direction: Literal["asc", "desc"] = "asc",
+    include_individual: bool = True,
 ):
     task_time = select(func.max(ScanTaskRun.created_at)).where(ScanTaskRun.task_id == ScanTask.id).scalar_subquery()
+    task_schedule = func.json_typeof(ScanTask.configuration["schedule"]) == "object"
+    latest_run = select(ScanTaskRun.id).where(ScanTaskRun.task_id == ScanTask.id).order_by(
+        ScanTaskRun.id.desc()).limit(1).correlate(ScanTask).scalar_subquery()
+    target_count = select(func.count()).where(ScanTaskTarget.run_id == latest_run).scalar_subquery()
+    task_order = {
+        "name": func.lower(ScanTask.name),
+        "type": case((task_schedule, "Scheduled"), (target_count > 1, "Multi-host"),
+                     (latest_run.is_(None), "Scan task"), else_="Individual"),
+        "latest_at": select(ScanTaskRun.created_at).where(ScanTaskRun.id == latest_run).scalar_subquery(),
+        "results": target_count,
+    }
     task_rows = select(literal("task").label("kind"), ScanTask.id.label("id"),
                        func.coalesce(task_time, ScanTask.created_at).label("latest_at"))
+    if sort:
+        task_rows = task_rows.add_columns(task_order[sort].label("sort_value"))
     if scheduled:
-        task_rows = task_rows.where(func.json_typeof(ScanTask.configuration["schedule"]) == "object")
+        task_rows = task_rows.where(task_schedule)
     sources = [task_rows]
 
     asset_schedule = func.json_typeof(Asset.schedule) == "object"
     include_asset_schedules = principal.allows("assets:read")
     if include_asset_schedules:
-        sources.append(select(literal("schedule"), Asset.id, Asset.last_scheduled_at).where(asset_schedule))
+        schedule_rows = select(literal("schedule"), Asset.id, Asset.last_scheduled_at).where(asset_schedule)
+        if sort:
+            has_results = select(Scan.id).where(Scan.asset_id == Asset.id, Scan.scope == "scheduled").exists()
+            schedule_order = {"name": func.lower(Asset.hostname), "type": literal("Scheduled"),
+                              "latest_at": Asset.last_scheduled_at, "results": case((has_results, 1), else_=0)}
+            schedule_rows = schedule_rows.add_columns(schedule_order[sort])
+        sources.append(schedule_rows)
     scan_time = func.coalesce(Scan.queued_at, Scan.started_at, Scan.finished_at)
-    if not scheduled:
+    if not scheduled and include_individual:
         scopes = Scan.scope.in_(("individual", "scheduled"))
         if include_asset_schedules:
             scopes = scopes & ((Scan.scope != "scheduled") | asset_schedule.is_not(True))
-        sources.append(select(literal("scan"), Scan.id, scan_time).join(Asset).where(scopes))
-        sources.append(select(literal("bulk"), func.min(Scan.id), func.max(scan_time)).where(Scan.scope == "bulk")
-                       .group_by(func.coalesce(Scan.correlation_id, cast(Scan.id, String))))
+        scan_rows = select(literal("scan"), Scan.id, scan_time).join(Asset).where(scopes)
+        if sort:
+            scan_order = {"name": func.lower(Asset.hostname), "latest_at": scan_time, "results": literal(1),
+                          "type": case((Scan.scope == "scheduled", "Scheduled"), else_="Individual")}
+            scan_rows = scan_rows.add_columns(scan_order[sort])
+        sources.append(scan_rows)
+    if not scheduled:
+        bulk_rows = select(literal("bulk"), func.min(Scan.id), func.max(scan_time)).where(Scan.scope == "bulk").group_by(
+            func.coalesce(Scan.correlation_id, cast(Scan.id, String)))
+        if sort:
+            bulk_order = {"name": func.concat("multi-host scan #", func.min(Scan.id)), "type": literal("Multi-host"),
+                          "latest_at": func.max(scan_time), "results": func.count()}
+            bulk_rows = bulk_rows.add_columns(bulk_order[sort])
+        sources.append(bulk_rows)
 
     items = union_all(*sources).subquery()
     total = await db.scalar(select(func.count()).select_from(items))
-    page = (await db.execute(select(items).order_by(items.c.latest_at.desc().nulls_last(), items.c.id.desc(), items.c.kind)
+    query = select(items)
+    if sort:
+        column = items.c.sort_value
+        query = query.order_by((column.desc() if direction == "desc" else column.asc()).nulls_last())
+    page = (await db.execute(query.order_by(items.c.latest_at.desc().nulls_last(), items.c.id.desc(), items.c.kind)
                              .offset(offset).limit(limit))).all()
     ids = {kind: [row.id for row in page if row.kind == kind] for kind in ("task", "schedule", "scan", "bulk")}
 
@@ -357,9 +400,10 @@ async def task_connection_check(task_id: int, data: ConnectionCheckSelection, db
     credential_id = data.credential_id or (ids[0] if ids else None)
     if credential_id not in ids:
         raise HTTPException(422, "Choose one of the task credentials")
-    platform = task.configuration["platform"]
+    platform = task.configuration.get("platform")
     await validate_credentials(db, [credential_id], platform)
     credential = await db.get(Credential, credential_id)
+    platform = platform or credential_platform(credential.type)
     db.expunge(credential)
     await db.rollback()
     results = await asyncio.gather(*(
@@ -430,12 +474,14 @@ def render_log(run: dict) -> str:
     def label(value: str) -> str:
         return value.replace("_", " ").lower()
 
+    platform = run.get("platform")
+    platform_label = {"windows": "windows (WinRM)", "linux": "linux (SSH)"}.get(platform, "Automatic")
     lines = [
         f"Inventory Scanner  |  Task #{run['task_id']}  |  Run #{run['id']}",
         "=" * 68,
         f"Task:          {line(run['name'])}",
         f"Queued at:     {run['created_at'].isoformat()}",
-        f"Platform:      {run['platform']} ({'WinRM' if run['platform'] == 'windows' else 'SSH'})",
+        f"Platform:      {platform_label}",
         f"Input targets: {line(run['targets'])}",
         f"Projects:      {line(', '.join(run['projects']) or '—')}",
         f"Tags:          {line(', '.join(run['tags']) or '—')}",

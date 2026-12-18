@@ -5,12 +5,24 @@ import { useAccess } from '../auth/access';
 import { useReload } from '../hooks/useReload';
 import { CredentialModal } from '../components/credentials/CredentialModal';
 import { Badge } from '../components/common/Badge';
+import { sortRows, useTableSort } from '../components/common/SortHeading';
 import { Empty } from '../components/common/Empty';
 import { fmt } from '../utils/format';
+
+const columns = [
+  ['name', 'Name'], ['type', 'Type'], ['username', 'Username'], ['domain', 'Domain'],
+  ['project', 'Project'], ['port', 'Port / TLS'], ['last_used_at', 'Last used'],
+] as const;
 
 export function Credentials() {
   const canManage = useAccess('credentials:manage');
   const [rows, setRows] = useState<Credential[]>([]);
+  const { sort, heading } = useTableSort<(typeof columns)[number][0]>();
+  const ordered = sortRows(rows, sort, (row, field) => {
+    if (field === 'port') return (row.port ?? 0) * 2 + Number(row.type === 'winrm_password' && row.verify_tls);
+    if (field === 'last_used_at') return row.last_used_at ? Date.parse(row.last_used_at) : undefined;
+    return row[field];
+  });
   const [modal, setModal] = useState(false);
   const [edit, setEdit] = useState<Credential | null>(null);
   const [err, setErr] = useState('');
@@ -46,10 +58,10 @@ export function Credentials() {
         <div className="table-wrap">
           <table>
             <thead>
-              <tr><th>Name</th><th>Type</th><th>Username</th><th>Domain</th><th>Project</th><th>Port / TLS</th><th>Last used</th><th></th></tr>
+              <tr>{columns.map(([field, label]) => heading(field, label))}<th aria-label="Actions" /></tr>
             </thead>
             <tbody>
-              {rows.map((c) => (
+              {ordered.map((c) => (
                 <tr key={c.id}>
                   <td><strong>{c.name}</strong></td>
                   <td><Badge text={c.type} /></td>

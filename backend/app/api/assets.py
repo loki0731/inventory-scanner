@@ -1,7 +1,7 @@
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, or_, select
+from sqlalchemy import Text, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.dialects.postgresql import insert
 
@@ -9,17 +9,21 @@ from app.core.auth import require_permission
 from app.core.logging import bind_context, operation_id
 from app.db.database import get_session
 from app.db.models import Asset, Credential, Project, Scan, ScanTask, utcnow
+from app.domain.task_credentials import credential_platform
 from app.schemas import (
     AssetCreate,
     AssetOut,
+    AssetSoftwareLabel,
     AssetUpdate,
     BulkScanCreate,
     Page,
+    Platform,
     ProjectCreate,
     ScanCreateOut,
 )
 from app.services.audit import audit, changed
 from app.services.catalogue_lock import lock_catalogue
+from app.services.software_registry_query import asset_group_labels
 from app.services.target_discovery import parse_targets
 from app.services.scan_queue import ActiveScanError, AssetNotFoundError, create_scan, enqueue_scan
 
@@ -37,6 +41,8 @@ async def list_assets(
     db: AsyncSession = Depends(get_session),
     project: Annotated[str | None, Query(max_length=100)] = None,
     scheduled: bool = False,
+    sort: Literal["hostname", "labels", "platform", "last_scan_at"] | None = None,
+    direction: Literal["asc", "desc"] = "asc",
 ):
     query = select(Asset).where(Asset.pending_discovery.is_(False))
     if project == "":
@@ -59,13 +65,25 @@ async def list_assets(
             *(select(1).where(label.ilike(pattern, escape="/")).exists() for label in labels),
         ))
     total = await db.scalar(select(func.count()).select_from(query.subquery()))
+    if sort:
+        column = {
+            "hostname": func.lower(Asset.hostname),
+            "labels": func.lower(func.concat(cast(Asset.projects, Text), ' ', cast(Asset.tags, Text))),
+            "platform": Asset.platform,
+            "last_scan_at": Asset.last_scan_at,
+        }[sort]
+        query = query.order_by((column.desc() if direction == "desc" else column.asc()).nulls_last())
     result = await db.execute(query.order_by(Asset.id).limit(limit).offset(offset))
 
     rows = result.scalars().all()
+    principal = db.info.get("principal")
+    labels_by_asset = await asset_group_labels(db, [asset.id for asset in rows]) if principal and principal.allows("inventory:read") else {}
 
     return Page[AssetOut](
         items=[
-            AssetOut.model_validate(asset)
+            AssetOut.model_validate(asset).model_copy(update={
+                "software_labels": [AssetSoftwareLabel.model_validate(label) for label in labels_by_asset.get(asset.id, [])],
+            })
             for asset in rows
         ],
         total=total or 0,
@@ -222,22 +240,25 @@ async def bulk_scan(data: BulkScanCreate, db: AsyncSession = Depends(get_session
     return result
 
 
-async def validate_credentials(db: AsyncSession, ids: list[int], platform: str) -> None:
+async def validate_credentials(
+    db: AsyncSession, ids: list[int], platform: Platform | None,
+) -> dict[int, Platform]:
     if not ids:
-        return
+        return {}
     credentials = (await db.scalars(select(Credential).where(
         Credential.id.in_(ids)
     ).order_by(Credential.id).with_for_update(read=True))).all()
-    if len(credentials) != len(ids):
+    platforms = {item.id: credential_platform(item.type) for item in credentials}
+    if len(platforms) != len(ids):
         raise HTTPException(400, "A selected credential no longer exists. Choose a replacement.")
-    allowed = {"winrm_password"} if platform == "windows" else {"ssh_password", "ssh_private_key"}
-    if any(item.type not in allowed for item in credentials):
+    if platform is not None and any(value != platform for value in platforms.values()):
         raise HTTPException(400, "Credentials must match the selected platform")
+    return {credential_id: platforms[credential_id] for credential_id in ids}
 
 
 async def queue_bulk_targets(
     db: AsyncSession, data: BulkScanCreate, targets: list[str], *, task_credential: bool = False, profile: str = 'full_inventory',
-    scope: str = "individual",
+    scope: str = "individual", allowed_platforms: set[Platform] | None = None,
 ) -> dict:
     await lock_catalogue(db)
     await validate_credentials(db, [data.credential_id], data.platform)
@@ -269,8 +290,11 @@ async def queue_bulk_targets(
                 continue
 
             if not asset.pending_discovery:
-                if asset.platform != data.platform:
+                if allowed_platforms is None and asset.platform != data.platform:
                     skipped.append({"ip_address": address, "reason": f"Asset platform is {asset.platform}; scan platform is {data.platform.value}"})
+                    continue
+                if allowed_platforms is not None and asset.platform not in allowed_platforms:
+                    skipped.append({"ip_address": address, "reason": f"Asset platform is {asset.platform}; no matching credential"})
                     continue
                 if not task_credential and asset.credential_id != data.credential_id:
                     skipped.append({"ip_address": address, "reason": "Asset has a different credential"})
@@ -311,7 +335,11 @@ async def get_asset(
             detail="Asset not found",
         )
 
-    return AssetOut.model_validate(obj)
+    principal = db.info.get("principal")
+    labels = await asset_group_labels(db, [obj.id]) if principal and principal.allows("inventory:read") else {}
+    return AssetOut.model_validate(obj).model_copy(update={
+        "software_labels": [AssetSoftwareLabel.model_validate(label) for label in labels.get(obj.id, [])],
+    })
 
 
 @router.put("/{asset_id}", response_model=AssetOut, dependencies=[Depends(require_permission("assets:manage"))])

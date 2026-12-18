@@ -3,6 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, downloadReportFile, downloadReportPdf, SoftwareReportFormat } from '../api/client';
 import { Loader } from '../components/common/Loader';
+import { SortHeading } from '../components/common/SortHeading';
 import { Pagination } from '../components/common/Pagination';
 import { ExportEntry, isExportActive, ReportWorkspace, reportExportsKey } from '../components/inventory/ReportWorkspace';
 import { FieldSelect, QueryGroup, ReportChoices, ReportColumns } from '../components/inventory/ReportControls';
@@ -79,7 +80,8 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
   const [previewResult, setPreview] = useState<{ configuration: string; data: Preview }>();
   const [previewError, setPreviewError] = useState('');
   const [refresh, setRefresh] = useState(0);
-  const [page, setPage] = useState({ forConfiguration: '', offset: 0 });
+  const [page, setPage] = useState({ forQuery: '', offset: 0 });
+  const [previewSort, setPreviewSort] = useState<{ configuration: string; column: number; direction: 'asc' | 'desc' }>();
   const [working, setWorking] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState('');
@@ -175,8 +177,10 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
   }, [auditSource, auditQuery, loadedScope, scopeType, scopeChoices, networks, params, filters, source, vendors, products, softwareGroups, projects, version, os, ip,
     status, title, filename, columns, layout, sorting, groupBy, format, options, softwareMode, removed, matrixProducts, matrixValue]);
 
-  const offset = page.forConfiguration === serialized ? page.offset : 0;
-  const preview = previewResult?.configuration === serialized && previewResult.data.offset === offset ? previewResult.data : undefined;
+  const activePreviewSort = previewSort?.configuration === serialized ? previewSort : undefined;
+  const previewQuery = activePreviewSort ? serialized + ':' + activePreviewSort.column + ':' + activePreviewSort.direction : serialized;
+  const offset = page.forQuery === previewQuery ? page.offset : 0;
+  const preview = previewResult?.configuration === previewQuery && previewResult.data.offset === offset ? previewResult.data : undefined;
   const ready = !!title.trim() && !!columns.length && (layout !== 'matrix' || matrixProducts.length > 0)
     && (auditSource || ((!scopeLookup || scopeChoices.length > 0) && (scopeType !== 'selected_networks' || lines(networks).length > 0)));
   useEffect(() => {
@@ -184,14 +188,19 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
     if (!ready) return;
     const controller = new AbortController();
     const timer = setTimeout(() => {
-      api<Preview>(REPORT_API + '/preview?limit=' + pageSize + '&offset=' + offset, {
+      const query = new URLSearchParams({ limit: String(pageSize), offset: String(offset) });
+      if (activePreviewSort) {
+        query.set('sort_column', String(activePreviewSort.column));
+        query.set('direction', activePreviewSort.direction);
+      }
+      api<Preview>(REPORT_API + '/preview?' + query, {
         method: 'POST', body: serialized, signal: controller.signal,
-      }).then((result) => { if (!controller.signal.aborted) setPreview({ configuration: serialized, data: result }); })
+      }).then((result) => { if (!controller.signal.aborted) setPreview({ configuration: previewQuery, data: result }); })
         .catch((error: Error) => { if (!controller.signal.aborted) setPreviewError(error.message); })
         .finally(() => { if (!controller.signal.aborted) setWorking(false); });
     }, 420);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [serialized, offset, refresh, ready]);
+  }, [serialized, previewQuery, activePreviewSort, offset, refresh, ready]);
 
   function loadConfiguration(config: ReportConfig) {
     setAuditQuery(config.audit_query || null);
@@ -381,10 +390,21 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
         </p>}
         {preview && <>
           <div className="report-preview-stats">{Object.entries(preview.statistics).filter(([key]) => !auditSource || key === "rows").map(([key, count]) =>
-            <span key={key}><strong>{count.toLocaleString()}</strong> {key}</span>)}</div>
+            <span key={key}><strong>{count.toLocaleString()}</strong> {source === 'users' && key === 'rows' ? 'users' : key}</span>)}</div>
           <div className="table-wrap">
             <table className="compact-table">
-              <thead><tr>{preview.columns.map((label, index) => <th key={index}>{label}</th>)}</tr></thead>
+              <thead><tr>{preview.columns.map((label, index) => {
+                if (options.include_row_numbers && index === 0) return <th scope="col" key={index}>{label}</th>;
+                const column = index - Number(options.include_row_numbers);
+                const active = activePreviewSort?.column === column;
+                return <SortHeading key={index} label={label}
+                  direction={active ? activePreviewSort.direction === 'asc' ? 'ascending' : 'descending' : undefined}
+                  onClick={() => {
+                    setPage({ forQuery: '', offset: 0 });
+                    setPreviewSort({ configuration: serialized, column,
+                      direction: active && activePreviewSort.direction === 'asc' ? 'desc' : 'asc' });
+                  }} />;
+              })}</tr></thead>
               <tbody>{preview.rows.map((row, index) => <Fragment key={index}>
                 {preview.groups.length > 0 && (index === 0 || preview.groups[index] !== preview.groups[index - 1]) &&
                   <tr className="report-preview-group"><th colSpan={preview.columns.length}>{preview.groups[index]}</th></tr>}
@@ -399,7 +419,7 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
             </table>
           </div>
           <Pagination offset={offset} limit={pageSize} total={preview.statistics.rows}
-            onPage={(value) => setPage({ forConfiguration: serialized, offset: value })} />
+            onPage={(value) => setPage({ forQuery: previewQuery, offset: value })} />
         </>}
       </section>
     </div>

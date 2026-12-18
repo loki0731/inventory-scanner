@@ -13,7 +13,7 @@ from app.core.config import settings
 from app.db.models import Asset, InventoryFeedState, InventorySnapshot, Scan, Software
 from app.domain.inventory import CollectionStatus
 from app.services.inventory_projection import software_document
-from app.domain.software_policy import is_inventory_software
+from app.domain.software_policy import is_inventory_software, WINDOWS_LEGACY_APPLICATION_SOURCES
 
 Status = Literal["PRESENT", "STALE", "UNKNOWN"]
 Completeness = Literal["COMPLETE", "PARTIAL", "STALE", "UNKNOWN"]
@@ -308,6 +308,8 @@ async def project_asset(db, asset, namespace, snapshot, reference_time) -> Asset
     else:
         # Validate and project each batch before loading more raw collector rows.
         sql = select(Software).where(Software.asset_id == asset.id, Software.active.is_(True))
+        if asset.platform == "windows":
+            sql = sql.where(Software.source.not_in(WINDOWS_LEGACY_APPLICATION_SOURCES))
         rows = await db.stream_scalars(sql.order_by(Software.id).execution_options(yield_per=256))
         try:
             async for batch in rows.partitions():

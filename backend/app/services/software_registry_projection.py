@@ -8,6 +8,7 @@ from sqlalchemy import insert, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.db.software_registry import changes, installations
+from app.domain.storage import removable_path
 from app.services.software_aggregation import consolidate_software, version_key
 
 
@@ -101,7 +102,7 @@ def projected_rows(asset_id, payload, observed_at, consolidated=None, *, accept_
     return rows
 
 
-def reconcile(previous, incoming, coverage, observed_at, scan_id):
+def reconcile(previous, incoming, coverage, observed_at, scan_id, *, devices=(), application_sources=None, excluded_sources=()):
     updates, events = [], []
     added, removed = defaultdict(list), defaultdict(list)
 
@@ -139,6 +140,12 @@ def reconcile(previous, incoming, coverage, observed_at, scan_id):
             continue
         confirmed = bool(old["sources"]) and all(coverage.get(source, {}).get("status") in COMPLETE
                                                   for source in old["sources"])
+        # A known removable path is outside the inventory scope.
+        confirmed = confirmed or removable_path(old["path"], devices)
+        old_sources = set(old["sources"])
+        excluded_source = bool(old_sources) and (old_sources.issubset(excluded_sources)
+            or (application_sources is not None and not old_sources.intersection(application_sources)))
+        confirmed = confirmed or excluded_source
         status = "REMOVED" if confirmed else "STALE"
         if status != old["status"]:
             updates.append({**old, "status": status, "observed_at": observed_at})
@@ -167,7 +174,7 @@ def registry_update(table=installations):
     )
 
 
-async def update_registry(db, snapshot, observed_at, consolidated, *, accept_partial=False):
+async def update_registry(db, snapshot, observed_at, consolidated, *, accept_partial=False, excluded_sources=()):
     previous = {row["key"]: dict(row) for row in (await db.execute(
         select(installations).where(installations.c.asset_id == snapshot.asset_id)
     )).mappings()}
@@ -176,6 +183,8 @@ async def update_registry(db, snapshot, observed_at, consolidated, *, accept_par
     updates, events = reconcile(
         previous, projected_rows(snapshot.asset_id, snapshot.payload, observed_at, consolidated, accept_partial=accept_partial),
         snapshot.payload.get("coverage") or {}, observed_at, snapshot.scan_id,
+        devices=(snapshot.payload.get("storage") or {}).get("devices", []),
+        application_sources=snapshot.payload.get("application_sources"), excluded_sources=excluded_sources,
     )
     if updates:
         await db.execute(registry_update(), updates)

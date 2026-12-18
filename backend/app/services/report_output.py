@@ -29,13 +29,13 @@ def validate_export_configuration(configuration):
         raise HTTPException(422, "Choose at most 60 columns for Word and PDF, including matrix columns and numbering")
 
 
-async def consistent_dataset(db, configuration):
+async def consistent_dataset(db, configuration, *, preview_order=None):
     validate_export_configuration(configuration)
     await db.rollback()
     await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
     await db.execute(text("SET LOCAL statement_timeout = '90s'"))
     try:
-        dataset = await build_dataset(db, configuration)
+        dataset = await build_dataset(db, configuration, preview_order=preview_order)
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
     return dataset, await dataset_stats(db, dataset)

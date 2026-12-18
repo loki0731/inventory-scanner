@@ -531,6 +531,76 @@ async def test_named_scan_task_edit_rerun_and_report(postgres, monkeypatch, all_
         assert filtered_runs["task"]["schedule"] == config["schedule"]
 
 
+async def test_platform_free_task_runs_mixed_cidr_and_single_ip(postgres, monkeypatch):
+    from app.db.database import get_session
+    from app.db.models import Credential
+    from app.services import scan_service
+
+    sessions, _, _ = postgres
+    async with sessions.begin() as db:
+        ssh = Credential(name="SSH", type="ssh_password", username="scan", encrypted_secret="unused")
+        winrm = Credential(name="WinRM", type="winrm_password", username="scan", encrypted_secret="unused")
+        db.add_all([ssh, winrm, Asset(hostname="linux-existing", ip_address="192.0.2.0", platform="linux")])
+        await db.flush()
+        credential_ids = [ssh.id, winrm.id]
+
+    calls = []
+
+    async def collect(asset, scan_id, started, profile, paths, ids, credentials):
+        calls.append((asset.ip_address, asset.platform, ids))
+        if asset.ip_address == "192.0.2.1" and asset.platform == "linux":
+            return queue.ScanResult("UNREACHABLE")
+        return queue.ScanResult("SUCCESS", credential_attempts=[{
+            "credential_id": ids[0], "hostname": "inventory-host",
+        }])
+
+    async def override_session():
+        async with sessions() as db:
+            yield db
+
+    monkeypatch.setitem(app.dependency_overrides, get_session, override_session)
+    monkeypatch.setattr(scan_service, "SessionLocal", sessions)
+    monkeypatch.setattr(scan_service, "collect_for_target", collect)
+
+    schedule = {"weekday": 2, "time": "03:30", "timezone": "UTC"}
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test",
+        headers={"Authorization": f"Bearer {settings.api_token.get_secret_value()}"},
+    ) as client:
+        base = "/api/v1/scan-tasks"
+        response = await client.post(base, json={
+            "name": "Mixed network", "targets": "192.0.2.0/31", "credential_ids": credential_ids,
+            "profile": "discovery", "schedule": schedule,
+        })
+        assert response.status_code == 201, response.text
+        task = response.json()
+        assert task["platform"] is None
+        assert task["schedule"] == schedule
+        assert task["latest_run"]["counts"] == {"QUEUED": 2}
+
+        for _ in range(2):
+            assert await queue.process_next_scan(asyncio.Event())
+        assert calls == [
+            ("192.0.2.0", "linux", credential_ids[:1]),
+            ("192.0.2.1", "linux", credential_ids[:1]),
+            ("192.0.2.1", "windows", credential_ids[1:]),
+        ]
+
+        response = await client.post(base, json={
+            "name": "One address", "targets": "192.0.2.1", "credential_ids": credential_ids,
+            "profile": "discovery",
+        })
+        assert response.status_code == 201, response.text
+        assert response.json()["latest_run"]["counts"] == {"QUEUED": 1}
+        assert await queue.process_next_scan(asyncio.Event())
+        assert len(calls) == 4
+        assert calls[-1] == ("192.0.2.1", "windows", credential_ids[1:])
+
+    async with sessions() as db:
+        windows = await db.scalar(select(Asset).where(Asset.ip_address == "192.0.2.1"))
+        assert (windows.platform, windows.credential_id, windows.pending_discovery) == ("windows", credential_ids[1], False)
+
+
 async def test_project_survives_member_move(postgres):
     from app.schemas import AssetUpdate, ProjectCreate
 

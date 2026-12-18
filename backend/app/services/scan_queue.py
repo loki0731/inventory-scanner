@@ -14,9 +14,9 @@ from sqlalchemy.orm import aliased
 from app.core.config import settings
 from app.core.logging import bind_context, event, operation_id
 from app.db.database import SessionLocal, scan_lock_engine
-from app.db.models import ACTIVE_SCAN_PREDICATE, Asset, Scan, ScanTaskRun, ScanTaskTarget
+from app.db.models import ACTIVE_SCAN_PREDICATE, Asset, Credential, Scan, ScanTaskRun, ScanTaskTarget
 from app.services.catalogue_lock import lock_catalogue
-from app.domain.task_credentials import task_credential_ids
+from app.domain.task_credentials import credential_platform, task_credential_ids
 from app.services.audit import audit
 from app.services.scan_service import ScanResult, collect_scan, save_inventory, save_unavailable_inventory, scan_trace
 from app.services.task_results import save_task_target
@@ -223,7 +223,23 @@ async def _finish_scan(
         scan.finished_at = _now()
         scan.error = reason_for(result.status) if result.error or result.status not in _COMPLETED_STATUSES else None
         scan.worker_expires_at = None
-        task_id = await db.scalar(select(ScanTaskRun.task_id).join(ScanTaskTarget).where(ScanTaskTarget.scan_id == scan.id))
+        task = (await db.execute(select(ScanTaskRun.task_id, ScanTaskRun.configuration, ScanTaskTarget.ip_address)
+                                 .join(ScanTaskTarget).where(ScanTaskTarget.scan_id == scan.id))).one_or_none()
+        task_id = task.task_id if task else None
+        if (task and task.configuration.get("platform") is None and asset.pending_discovery
+                and task.ip_address == asset.ip_address and result.status in _COMPLETED_STATUSES
+                and scan.profile != "connection_check"):
+            selected_ids = task_credential_ids(task.configuration)
+            for attempt in result.credential_attempts:
+                credential_id = attempt.get("credential_id")
+                if type(credential_id) is int and credential_id in selected_ids and (
+                    attempt.get("hostname") or attempt.get("status") in ("SUCCESS", "PARTIAL_SUCCESS")
+                ):
+                    credential = await db.get(Credential, credential_id, with_for_update={"key_share": True, "read": True})
+                    if credential is not None:
+                        asset.platform = credential_platform(credential.type)
+                        asset.credential_id = credential.id
+                        break
         scan.diagnostics = [
             {"credential_id": item["credential_id"], "status": item["status"]}
             for item in result.credential_attempts if isinstance(item, dict)

@@ -1,10 +1,10 @@
 from datetime import timedelta
 import secrets
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, field_validator, model_validator
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import case, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
@@ -324,8 +324,24 @@ def user_view(user: UserAccount) -> dict:
 
 @access_router.get("/users")
 async def users(db: DB, limit: Annotated[int, Query(ge=1, le=100)] = 25,
-                offset: Annotated[int, Query(ge=0)] = 0):
-    items = (await db.scalars(select(UserAccount).order_by(UserAccount.id.desc()).offset(offset).limit(limit))).all()
+                offset: Annotated[int, Query(ge=0)] = 0,
+                sort: Literal["username", "role", "status"] | None = None,
+                direction: Literal["asc", "desc"] = "asc"):
+    query = select(UserAccount)
+    if sort:
+        if sort == "role":
+            query = query.outerjoin(AccessRole, UserAccount.role_id == AccessRole.id)
+        column = {
+            "username": func.lower(UserAccount.username),
+            "role": func.lower(func.coalesce(AccessRole.name, "Unassigned")),
+            "status": case(
+                (UserAccount.approved_at.is_(None), "Pending approval"),
+                (UserAccount.enabled & UserAccount.role_id.is_not(None), "Active"),
+                else_="Inactive",
+            ),
+        }[sort]
+        query = query.order_by(column.desc() if direction == "desc" else column.asc())
+    items = (await db.scalars(query.order_by(UserAccount.id.desc()).offset(offset).limit(limit))).all()
     total = await db.scalar(select(func.count()).select_from(UserAccount))
     return {"items": [user_view(user) for user in items], "total": total}
 

@@ -2,7 +2,10 @@ export type Page = 'dashboard' | 'assets' | 'projects' | 'credentials' | 'scans'
 
 export type WeeklySchedule = { weekday: number; time: string; timezone: string };
 
+export type AssetSoftwareLabel = { id: number; name: string; color: string; stale: boolean };
+
 export type Asset = {
+  software_labels?: AssetSoftwareLabel[];
   id: number;
   hostname: string;
   fqdn?: string | null;
@@ -117,6 +120,8 @@ export type InventoryPayload = {
     };
   };
   scan?: { finished_at?: string | null; status?: string };
+  storage?: { devices: { name: string; label?: string; type: string; bus?: string;
+    size_bytes?: number; removable: boolean; software_scan: boolean | null }[] };
   network?: { interfaces: { name: string; mac?: string | null; addresses: string[] }[] };
   system?: { cpu?: string; ram_bytes?: number; uptime_seconds?: number };
   updates?: { kb: string; description?: string; installed_on?: string }[];
@@ -167,7 +172,7 @@ export type ScanTaskSettings = {
   max_concurrent?: number;
   name: string;
   targets: string;
-  platform: 'linux' | 'windows';
+  platform: 'linux' | 'windows' | null;
   credential_id: number | null;
   credential_ids?: number[];
   projects: string[];

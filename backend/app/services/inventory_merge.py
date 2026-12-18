@@ -22,7 +22,7 @@ def merge_raw_inventory(base: RawInventory, extra: RawInventory) -> None:
             for key, observed in value.items():
                 if current.get(key) in (None, ""):
                     current[key] = observed
-        elif isinstance(current, list):
+        elif isinstance(current, list) and isinstance(value, list):
             current.extend(entry for entry in value if entry not in current)
         elif current is None or current == "":
             setattr(base.system, field.name, value)

@@ -14,6 +14,7 @@ import logging
 import re
 
 from app.collectors.base import Collector
+from app.collectors.windows.storage import STORAGE_PS, LOCAL_PATH_PS
 from app.domain.inventory import CollectionStatus, RawInventory, SoftwareItem
 
 logger = logging.getLogger(__name__)
@@ -64,7 +65,7 @@ _NOISE_PRODUCTS = frozenset({
 class WindowsFilesystemCollector(Collector):
     name = "windows.filesystem"
 
-    _PS = r"""
+    _PS = STORAGE_PS + LOCAL_PATH_PS + r"""
 $ErrorActionPreference = 'SilentlyContinue'
 $configured = @((ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__CONFIGURED_PATHS__')))))
 $scope = [System.Collections.Generic.List[object]]::new()
@@ -77,25 +78,32 @@ $stdDirs = @(
 )
 $appDataDirs = @($env:LOCALAPPDATA, $env:APPDATA)
 
-if (Test-Path "$env:USERPROFILE\scoop\apps") {
-    $stdDirs += "$env:USERPROFILE\scoop\apps"
+$stdDirs += "$env:USERPROFILE\scoop\apps"
+
+# Enumerate each level separately so junctions and mounted volumes are never followed.
+function Get-LocalExe {
+    [CmdletBinding()]
+    param([string]$Dir, [int]$Depth)
+    Get-ChildItem -LiteralPath $Dir -Filter '*.exe' -File -ErrorAction SilentlyContinue |
+        Where-Object { -not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) }
+    if ($Depth -gt 0) {
+        Get-ChildItem -LiteralPath $Dir -Directory -ErrorAction SilentlyContinue |
+            Where-Object { -not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) } |
+            ForEach-Object { Get-LocalExe -Dir $_.FullName -Depth ($Depth - 1) }
+    }
 }
 
 $customDirs = @()
-Get-PSDrive -PSProvider FileSystem |
-    Where-Object { $_.Root -and (Test-Path $_.Root) } |
-    ForEach-Object {
-        $excludes = @('Windows','Program Files','Program Files (x86)','Users',
-                      'ProgramData','System Volume Information','$Recycle.Bin',
-                      'Recovery','Boot')
-        Get-ChildItem -Path $_.Root -Directory -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -notin $excludes } |
-            Where-Object {
-                Get-ChildItem -Path $_.FullName -Filter '*.exe' -Recurse -Depth 2 `
-                    -ErrorAction SilentlyContinue | Select-Object -First 1
-            } |
-            ForEach-Object { $customDirs += $_.FullName }
-    }
+foreach ($drive in $localDrives) {
+    $root = $drive + '\'
+    $excludes = @('Windows','Program Files','Program Files (x86)','Users',
+                  'ProgramData','System Volume Information','$Recycle.Bin',
+                  'Recovery','Boot')
+    Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notin $excludes -and -not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) } |
+        Where-Object { Get-LocalExe -Dir $_.FullName -Depth 2 | Select-Object -First 1 } |
+        ForEach-Object { $customDirs += $_.FullName }
+}
 
 $skipExeNames = @('uninstall','uninst','update','updater','updater64',
                    'crash','helper','setup','install','squirrel','elevate',
@@ -104,7 +112,7 @@ $skipExeNames = @('uninstall','uninst','update','updater','updater64',
 
 function Get-MainExe {
     param([string]$Dir)
-    Get-ChildItem -Path $Dir -Filter '*.exe' -File -ErrorAction SilentlyContinue |
+    Get-LocalExe -Dir $Dir -Depth 0 |
         Where-Object { $_.BaseName.ToLower() -notin $skipExeNames } |
         Sort-Object Length -Descending |
         Select-Object -First 1
@@ -116,6 +124,12 @@ $result = [System.Collections.Generic.List[object]]::new()
 
 function Process-Dir {
     param([string]$Dir, [int]$Depth, [bool]$Exact = $false)
+    if (-not (Test-LocalStoragePath $Dir)) {
+        if ($Exact) {
+            $scope.Add([pscustomobject]@{path=$Dir;status='UNAVAILABLE';entries=0;reason='Not a verified internal storage path'})
+        }
+        return
+    }
     $readErrors = @()
     $root = Get-Item -LiteralPath $Dir -ErrorAction SilentlyContinue -ErrorVariable readErrors
     if (-not $root) {
@@ -123,7 +137,7 @@ function Process-Dir {
         return
     }
     $files = if ($root.PSIsContainer) {
-        Get-ChildItem -LiteralPath $Dir -Recurse -Depth $Depth -Filter '*.exe' -File -ErrorAction SilentlyContinue -ErrorVariable +readErrors
+        Get-LocalExe -Dir $Dir -Depth $Depth -ErrorVariable +readErrors
     } elseif ($Exact -and $root.Extension -eq '.exe') { $root }
     $status = if ($readErrors.Count) { 'PARTIAL' } else { 'SUCCESS' }
     $scope.Add([pscustomobject]@{path=$Dir;status=$status;entries=@($files).Count;errors=$readErrors.Count;depth=$Depth})
@@ -164,11 +178,11 @@ function Process-Dir {
 }
 
 foreach ($dir in $configured) { if ($dir) { Process-Dir $dir 2 $true } }
-foreach ($dir in $stdDirs)     { if ($dir -and (Test-Path $dir)) { Process-Dir $dir 3 } }
-foreach ($dir in $appDataDirs) { if ($dir -and (Test-Path $dir)) { Process-Dir $dir 2 } }
-foreach ($dir in $customDirs)  { if (Test-Path $dir) { Process-Dir $dir 2 } }
+foreach ($dir in $stdDirs)     { if ($dir) { Process-Dir $dir 3 } }
+foreach ($dir in $appDataDirs) { if ($dir) { Process-Dir $dir 2 } }
+foreach ($dir in $customDirs)  { if ($dir) { Process-Dir $dir 2 } }
 
-[pscustomobject]@{software=@($result.ToArray());paths=@($scope.ToArray())} | ConvertTo-Json -Compress -Depth 4
+[pscustomobject]@{software=@($result.ToArray());paths=@($scope.ToArray());storage_devices=$storageDevices} | ConvertTo-Json -Compress -Depth 4
 """
 
     async def collect(self, connection, inventory: RawInventory) -> CollectionStatus | None:
@@ -187,13 +201,15 @@ foreach ($dir in $customDirs)  { if (Test-Path $dir) { Process-Dir $dir 2 } }
         coverage = None
         if isinstance(data, dict) and "software" in data:
             paths = data.get("paths") or []
+            if "storage_devices" in data:
+                inventory.system.storage_devices = data["storage_devices"]
             data = data["software"] or []
             # The reported roots and traversal are bounded. Other user profiles
             # and deeper paths may contain software outside that scope.
             coverage = CollectionStatus.PARTIAL
             inventory.coverage["filesystem"] = {
                 "collector": self.name, "status": coverage, "paths": paths,
-                "scope": "Configured paths and readable standard application folders",
+                "scope": "Configured paths and application folders on verified internal drives",
                 "reason": "Bounded traversal of application folders",
             }
         if isinstance(data, dict):

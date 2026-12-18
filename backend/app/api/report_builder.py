@@ -95,9 +95,11 @@ async def options(kind: Lookup, db: AsyncSession = Depends(get_session), q: str 
 @router.post("/preview")
 async def preview(configuration: ReportConfig, db: AsyncSession = Depends(get_session),
                   offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=50),
-                  principal: Principal = Depends(current_principal)):
+                  principal: Principal = Depends(current_principal),
+                  sort_column: int | None = Query(None, ge=0), direction: Literal["asc", "desc"] = "asc"):
     validate_report_access(configuration.data_source, principal)
-    dataset, stats = await consistent_dataset(db, configuration)
+    preview_order = (sort_column, direction) if sort_column is not None else None
+    dataset, stats = await consistent_dataset(db, configuration, preview_order=preview_order)
     records = await db.execute(dataset.query.offset(offset).limit(limit))
     identifiers = identifier_columns(configuration)
     rows = [dataset_row(row, dataset.group_key, identifiers, offset + index if configuration.options.include_row_numbers else None)

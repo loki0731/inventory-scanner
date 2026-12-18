@@ -203,6 +203,25 @@ async def test_workspace_groups_subnet_scans_and_filters_schedules(client, postg
     assert {row["target_ip"] for row in batch.json()["items"]} == {"192.0.2.17", "192.0.2.18"}
     assert (await client.get(base + "/workspace", params={"limit": 1})).json()["total"] == 5
 
+    for field in ("name", "type", "latest_at", "results"):
+        ordered = await client.get(base + "/workspace", params={"sort": field, "direction": "desc"})
+        assert ordered.status_code == 200, ordered.text
+        if field == "results":
+            counts = [sum(row["counts"].values()) for row in ordered.json()["items"]]
+            assert counts == [2, 2, 1, 1, 1]
+    descending = await client.get(base + "/workspace", params={
+        "sort": "name", "direction": "desc", "limit": 1, "offset": 1,
+    })
+    assert [row["name"] for row in descending.json()["items"]] == ["Standalone host"]
+
+    task_list = await client.get(base + "/workspace", params={
+        "include_individual": "false", "sort": "name", "limit": 1,
+    })
+    assert task_list.status_code == 200, task_list.text
+    assert task_list.json()["total"] == 4
+    visible = await client.get(base + "/workspace", params={"include_individual": "false"})
+    assert {row["kind"] for row in visible.json()["items"]} == {"task", "schedule", "bulk"}
+
     schedules = await client.get(base + "/workspace", params={"scheduled": "true"})
     assert schedules.status_code == 200, schedules.text
     assert {row["name"] for row in schedules.json()["items"]} == {"Office subnet", "Weekly host"}
@@ -211,6 +230,14 @@ async def test_workspace_groups_subnet_scans_and_filters_schedules(client, postg
     assert individual.status_code == 200, individual.text
     assert individual.json()["total"] == 3
     assert {row["target_ip"] for row in individual.json()["items"]} == {"192.0.2.10", "192.0.2.11", "192.0.2.15"}
+    async with sessions.begin() as db:
+        db.add(Scan(asset_id=standalone.id, scope="individual", status="TIMEOUT", finished_at=utcnow()))
+    completed = await client.get("/api/v1/scans", params={"individual": "true", "status_group": "completed"})
+    assert completed.status_code == 200, completed.text
+    assert [(row["target_hostname"], row["status"]) for row in completed.json()["items"]] == [
+        ("Standalone host", "TIMEOUT"),
+    ]
+
     log = await client.get("/api/v1/scans/log.txt", params={"individual": "true"})
     assert f"Scan #{scheduled_scan} |" in log.text
     assert "192.0.2.1 |" not in log.text and "192.0.2.17 |" not in log.text

@@ -48,7 +48,8 @@ class LinuxSystemCollector(Collector):
         "printf '__RAM__\\n'; awk '/MemTotal:/{print $2*1024}' /proc/meminfo 2>/dev/null; "
         "printf '__IP__\\n'; hostname -I 2>/dev/null | awk '{print $1}'; "
         "printf '__UPTIME__\\n'; awk '{print int($1)}' /proc/uptime 2>/dev/null; "
-        "printf '__NETWORK__\\n'; ip -j address show 2>/dev/null || true"
+        "printf '__NETWORK__\\n'; ip -j address show 2>/dev/null || true; "
+        "printf '__STORAGE__\\n'; lsblk -J -b -d -o NAME,TYPE,TRAN,RM,SIZE,MODEL 2>/dev/null || true"
     )
 
     async def collect(self, connection, inventory: RawInventory) -> None:
@@ -90,6 +91,25 @@ class LinuxSystemCollector(Collector):
             }
             for item in interfaces if item.get("ifname") and "LOOPBACK" not in item.get("flags", [])
         ]
+
+        storage = self._one_line(sections.get("storage", []))
+        if storage:
+            try:
+                devices = json.loads(storage).get("blockdevices", [])
+                s.storage_devices = []
+                for device in devices:
+                    if device.get("type") != "disk":
+                        continue
+                    bus = device.get("tran")
+                    removable = bus == "usb" or str(device.get("rm")).lower() in {"1", "true"}
+                    s.storage_devices.append({
+                        "name": "/dev/" + device["name"], "label": device.get("model"),
+                        "type": "USB" if bus == "usb" else "Removable" if removable else "Fixed",
+                        "bus": bus, "size_bytes": device.get("size"),
+                        "removable": removable, "software_scan": False if removable else None,
+                    })
+            except (ValueError, KeyError, TypeError):
+                s.storage_devices = None
 
         cpu_raw = self._one_line(sections.get("cpu", []))
         s.cpu = cpu_raw if cpu_raw and cpu_raw.isdigit() else None

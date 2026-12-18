@@ -17,6 +17,7 @@ router = APIRouter(
     prefix="/api/v1/scans",
 )
 INDIVIDUAL_SCOPES = ("individual", "task_single", "scheduled")
+ACTIVE_STATUSES = ("QUEUED", "RUNNING")
 
 
 @router.get("", response_model=Page[ScanOut], dependencies=[Depends(require_permission("scans:read"))])
@@ -26,9 +27,11 @@ async def scans(
     status: str | None = None,
     asset_id: int | None = None,
     db: AsyncSession = Depends(get_session),
-    status_group: Literal["collected", "active"] | None = None,
+    status_group: Literal["collected", "active", "completed"] | None = None,
     individual: bool = False,
     batch_id: Annotated[int | None, Query(gt=0)] = None,
+    sort: Literal["id", "target", "status", "started_at", "finished_at", "duration", "software_count"] | None = None,
+    direction: Literal["asc", "desc"] = "asc",
 ):
     query = select(Scan, Asset.hostname, Asset.ip_address).join(Asset)
     count_query = select(func.count()).select_from(Scan)
@@ -48,9 +51,13 @@ async def scans(
         count_query = count_query.where(Scan.status == status)
 
     if status_group:
-        allowed = ("SUCCESS", "PARTIAL_SUCCESS") if status_group == "collected" else ("QUEUED", "RUNNING")
-        query = query.where(Scan.status.in_(allowed))
-        count_query = count_query.where(Scan.status.in_(allowed))
+        predicate = {
+            "collected": Scan.status.in_(("SUCCESS", "PARTIAL_SUCCESS")),
+            "active": Scan.status.in_(ACTIVE_STATUSES),
+            "completed": Scan.status.not_in(ACTIVE_STATUSES),
+        }[status_group]
+        query = query.where(predicate)
+        count_query = count_query.where(predicate)
 
     if asset_id is not None:
         query = query.where(Scan.asset_id == asset_id)
@@ -58,12 +65,18 @@ async def scans(
 
     total = await db.scalar(count_query)
 
-    result = await db.execute(
-        query
-        .order_by(Scan.id.desc())
-        .limit(limit)
-        .offset(offset)
-    )
+    if sort:
+        column = {
+            "id": Scan.id,
+            "target": func.lower(func.coalesce(func.nullif(Asset.hostname, ""), Asset.ip_address)),
+            "status": Scan.status,
+            "started_at": Scan.started_at,
+            "finished_at": Scan.finished_at,
+            "duration": Scan.finished_at - Scan.started_at,
+            "software_count": Scan.software_count,
+        }[sort]
+        query = query.order_by((column.desc() if direction == "desc" else column.asc()).nulls_last())
+    result = await db.execute(query.order_by(Scan.id.desc()).limit(limit).offset(offset))
 
     rows = result.all()
 

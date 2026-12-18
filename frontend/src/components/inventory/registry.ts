@@ -11,7 +11,7 @@ export type Stats = Record<string, number>;
 export type Page = { items: Row[]; total: number; statistics: Stats };
 export type Group = {
   id: number; name: string; description: string; color: string; created_at: string; updated_at: string; statistics?: Stats;
-  definition: { type: 'static' | 'dynamic'; logic: 'AND' | 'OR'; products: string[]; vendors: string[]; rules: Rule[] };
+  definition: { asset_label?: boolean; type: 'static' | 'dynamic'; logic: 'AND' | 'OR'; products: string[]; vendors: string[]; rules: Rule[] };
 };
 
 export const viewLabels: Record<View, string> = {
@@ -53,7 +53,7 @@ export const allColumns: Record<View, string[]> = {
 export const filters = ['vendor', 'name', 'original_name', 'version', 'architecture', 'os', 'project', 'asset_group',
   'ip', 'hostname', 'fqdn', 'subnet', 'sources', 'package_manager', 'last_successful_inventory', 'status',
   'freshness', 'segment', 'event_type', 'detected_at', 'path'];
-export const groupFilters = ['original_name', 'name', 'vendor', 'version', 'os', 'architecture', 'package_manager'];
+export const groupFilters = ['original_name', 'name', 'vendor', 'version', 'os', 'architecture', 'package_manager', 'sources'];
 
 export const operators: Record<string, string> = {
   equals: 'Equals', not_equals: 'Not equals', contains: 'Contains', not_contains: 'Does not contain',

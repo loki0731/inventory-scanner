@@ -7,11 +7,13 @@ import { softwareLookup } from './registry';
 import { Software, SoftwareObservation } from '../../types';
 import { fmt } from '../../utils/format';
 import { Badge } from '../common/Badge';
+import { sortRows, useTableSort } from '../common/SortHeading';
 import { Pagination } from '../common/Pagination';
-import { SortDirection, SortHeading } from '../common/SortHeading';
 import { InventoryTable } from './InventoryTable';
 
 const PAGE = 25;
+const displayVersion = (version?: string | null) =>
+  version && !['unknown', 'installed'].includes(version.toLowerCase()) ? version : undefined;
 type SoftwareLink = {
   product_id: string; base_name: string; original_name?: string; name: string;
   version?: string; architecture?: string; first_seen?: string; last_successful_inventory?: string;
@@ -29,7 +31,7 @@ function ObservationSources({ item, sources }: { item: Software; sources: string
     }
     const label = version && !['unknown', 'installed'].includes(version.toLowerCase()) ? version : 'Version unavailable';
     const evidence = observation.evidence;
-    const path = evidence?.install_location || (source === 'filesystem' ? evidence?.path : evidence?.binary_path);
+    const path = evidence?.install_location || (['filesystem', 'user_app'].includes(source) ? evidence?.path : evidence?.binary_path);
     return [[source, name, label, path, credential == null ? null : `Credential #${credential}`].filter(Boolean).join(' · ')];
   }
 
@@ -61,7 +63,7 @@ export function SoftwareTable({ software, empty, assetId }: { software: Software
   const [query, setQuery] = useState('');
   const [source, setSource] = useState('');
   const [offset, setOffset] = useState(0);
-  const [sort, setSort] = useState<{ field: 'name' | 'vendor'; direction: SortDirection }>();
+  const { sort, heading } = useTableSort<'name' | 'version' | 'vendor' | 'source' | 'architecture' | 'first' | 'last'>(() => setOffset(0));
   const sourcesFor = (item: Software) => item.sources?.length ? item.sources : [item.source || 'unknown'];
   const sources = [...new Set(software.flatMap(sourcesFor))].sort();
   const search = query.trim().toLowerCase();
@@ -69,17 +71,21 @@ export function SoftwareTable({ software, empty, assetId }: { software: Software
     (!source || sourcesFor(item).includes(source)) &&
     [item.name, item.vendor, item.version, item.version_upstream, item.purl, item.source_package, item.package_source]
       .join(' ').toLowerCase().includes(search));
-  if (sort) {
-    filtered.sort((a, b) => (a[sort.field] || '').localeCompare(b[sort.field] || '') *
-      (sort.direction === 'ascending' ? 1 : -1));
-  }
-  function heading(field: 'name' | 'vendor', label: string) {
-    return <SortHeading key={field} label={label} direction={sort?.field === field ? sort.direction : undefined}
-      onClick={() => {
-        setSort({ field, direction: sort?.field === field && sort.direction === 'ascending' ? 'descending' : 'ascending' });
-        setOffset(0);
-      }} />;
-  }
+  const ordered = sortRows(filtered, sort, (item, field) => {
+    switch (field) {
+      case 'first': {
+        const date = linkFor(item)?.first_seen ?? item.first_seen;
+        return date ? Date.parse(date) : undefined;
+      }
+      case 'last': {
+        const date = linkFor(item)?.last_successful_inventory;
+        return date ? Date.parse(date) : undefined;
+      }
+      case 'source': return sourcesFor(item).join(', ');
+      case 'version': return displayVersion(item.version);
+      default: return item[field];
+    }
+  });
   return <>
     <div className="list-toolbar">
       <input type="search" aria-label="Search software" placeholder="Search product, vendor, version or package" value={query} onChange={(e) => { setQuery(e.target.value); setOffset(0); }} />
@@ -87,8 +93,10 @@ export function SoftwareTable({ software, empty, assetId }: { software: Software
         <option value="">All sources</option>{sources.map((item) => <option key={item}>{item}</option>)}
       </select>
     </div>
-    <InventoryTable headers={[heading('name', 'Software / package'), 'Installed version', heading('vendor', 'Vendor'), 'Source', 'Arch', 'First inventory', 'Last successful inventory']}
-      rows={filtered.slice(offset, offset + PAGE).map((item) => {
+    <InventoryTable headers={[heading('name', 'Software / package'), heading('version', 'Installed version'),
+      heading('vendor', 'Vendor'), heading('source', 'Source'), heading('architecture', 'Arch'),
+      heading('first', 'First inventory'), heading('last', 'Last successful inventory')]}
+      rows={ordered.slice(offset, offset + PAGE).map((item) => {
         const registry = linkFor(item);
         return [
           <div className="primary-cell">
@@ -104,7 +112,7 @@ export function SoftwareTable({ software, empty, assetId }: { software: Software
               <span>{item.purl || item.source_package || item.package_source}</span>}
             {item.observation_status === 'STALE' && <span>Last known · not verified in latest scan</span>}
           </div>,
-          !item.version || ['unknown', 'installed'].includes(item.version.toLowerCase()) ? <span className="muted">Version unavailable</span> : <>
+          !displayVersion(item.version) ? <span className="muted">Version unavailable</span> : <>
             <code>{item.version}</code>{item.version_upstream && item.version_upstream !== item.version && <small className="cell-meta">Upstream {item.version_upstream}</small>}
           </>,
           item.vendor, <ObservationSources item={item} sources={sourcesFor(item)} />, item.architecture,

@@ -15,13 +15,13 @@ diff_inventory()  — список событий installed/version_changed/remo
   - payload.capabilities — Windows Capabilities (installed)
   - payload.drivers    — OEM-драйверы
 """
-
 import hashlib
 import json
 import re
 
 from app.domain.inventory import RawInventory, UserAccount, UsersInventory
 from app.domain.software_policy import is_inventory_software
+from app.domain.storage import removable_evidence
 from app.core.config import settings
 
 
@@ -72,6 +72,10 @@ def normalize(
     unique: dict[tuple, dict] = {}
 
     for item in raw.software:
+        if raw.application_sources is not None and item.source not in raw.application_sources:
+            continue
+        if removable_evidence(item.evidence, raw.system.storage_devices):
+            continue
         # 1) чистим NUL, 2) только потом strip()
         name = (_clean_str(item.name) or "").strip()
         if not name:
@@ -190,6 +194,11 @@ def normalize(
         ),
     }
 
+    if raw.application_sources is not None:
+        payload["application_sources"] = list(raw.application_sources)
+    if s.storage_devices is not None:
+        payload["storage"] = {"devices": s.storage_devices}
+
     if users := raw.coverage.get("users"):
         payload["users"] = UsersInventory(
             status=users["status"], items=sorted(raw.users, key=UserAccount.sort_key),
@@ -213,6 +222,8 @@ def fingerprint(payload: dict) -> str:
         ],
         "updates": payload.get("updates"),
     }
+    if "storage" in payload:
+        stable["storage"] = payload["storage"]
     if users := payload.get("users"):
         if users["items"] or users.get("collected_at"):
             stable["users"] = users["items"]

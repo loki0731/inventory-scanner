@@ -4,6 +4,7 @@ import { api, downloadExport } from '../api/client';
 import { Asset, InventoryHistoryEvent, InventoryPayload } from '../types';
 import { useAccess } from '../auth/access';
 import { AssetModal } from '../components/assets/AssetModal';
+import { SoftwareLabels } from '../components/assets/SoftwareLabels';
 import { Changes } from '../components/inventory/Changes';
 import { InventoryTable } from '../components/inventory/InventoryTable';
 import { Users } from '../components/inventory/Users';
@@ -31,6 +32,10 @@ function HostOverview({ asset, payload }: Pick<HostData, 'asset' | 'payload'>) {
   const os = identity?.os;
   const interfaces = payload.network?.interfaces || [];
   const memory = payload.system?.ram_bytes;
+  const securityLabels = asset.software_labels?.filter((label) => label.name.startsWith('AV · ')) || [];
+  const databaseLabels = asset.software_labels?.filter((label) => label.name.startsWith('DB · ')) || [];
+  const softwareLabels = asset.software_labels?.filter((label) =>
+    !label.name.startsWith('AV · ') && !label.name.startsWith('DB · ')) || [];
   const collectedStatus = payload.scan?.status;
   const collectedSource = (status: string) => ['SUCCESS', 'PARTIAL', 'EMPTY'].includes(status);
   const coverage = Object.entries(payload.coverage || {})
@@ -46,6 +51,13 @@ function HostOverview({ asset, payload }: Pick<HostData, 'asset' | 'payload'>) {
         ['Previous addresses', asset.address_history?.map((row) => row.ip_address + ' (' + row.segment + ')').join(', ') || undefined],
         ['Reported IP', identity?.ip_address], ['Domain / workgroup', os?.domain],
         ['Projects', asset.projects.join(', ') || 'Unassigned'], ['Tags', asset.tags.join(', ') || '—'],
+        ['Security software', securityLabels.length
+          ? <SoftwareLabels labels={securityLabels.map((label) => ({ ...label, name: label.name.slice(5) }))} />
+          : <span className="muted">Not verified</span>],
+        ['Database server software', databaseLabels.length
+          ? <SoftwareLabels labels={databaseLabels.map((label) => ({ ...label, name: label.name.slice(5) }))} />
+          : <span className="muted">Not verified</span>],
+        ['Software groups', softwareLabels.length ? <SoftwareLabels labels={softwareLabels} /> : undefined],
         ['Description', asset.description || '—'],
       ]} />
       <Facts title="Operating system" rows={[
@@ -67,9 +79,21 @@ function HostOverview({ asset, payload }: Pick<HostData, 'asset' | 'payload'>) {
         rows={interfaces.map((item) => [item.name, <code>{item.addresses.join(' · ') || '—'}</code>, item.mac])}
         empty="No network interfaces recorded for this inventory" />
     </section>
+    {payload.storage && <section className="panel host-section">
+      <div className="list-toolbar"><h3>Storage devices</h3></div>
+      <InventoryTable headers={['Device', 'Label', 'Type', 'Bus', 'Size (GiB)', 'Software scan']}
+        rows={payload.storage.devices.map((device) => [
+          device.name, device.label, device.type, device.bus,
+          device.size_bytes != null ? (device.size_bytes / 2 ** 30).toFixed(1) : null,
+          device.software_scan == null ? 'Package inventory' : device.software_scan ? 'Included' : 'Excluded',
+        ])}
+        empty="No storage devices identified" />
+    </section>}
     {coverage.length > 0 && <section className="panel host-section">
       <div className="list-toolbar"><h3>Collection coverage</h3></div>
       <InventoryTable headers={['Source', 'Status', 'Duration', 'Scope']}
+        values={coverage.map(([source, info]) => [source, formatStatus(info.status), info.duration_ms,
+          info.scope || (info.observations != null ? String(info.observations) : undefined)])}
         rows={coverage.map(([source, info]) => [source, formatStatus(info.status),
           info.duration_ms == null ? null : info.duration_ms + ' ms',
           <div className="primary-cell">
@@ -182,7 +206,10 @@ export function AssetInventory() {
         </div>
         {tab === 'software' && <SoftwareTable assetId={host.asset.id} key={assetId || 'applications'} software={applications} empty="No applications recorded" />}
         {tab === 'other-software' && <SoftwareTable assetId={host.asset.id} key={'other:' + assetId} software={otherSoftware} empty="No other software recorded" />}
-        {tab === 'users' && <Users key={host.asset.id} users={host.payload.users} windows={host.asset.platform === 'windows'} />}
+        {tab === 'users' && <Users key={host.asset.id} users={host.payload.users} windows={host.asset.platform === 'windows'}
+          onExport={canExport ? () => navigate('/reports?' + new URLSearchParams({
+            source: 'users', scope: 'current_selection', asset: String(host.asset.id),
+          })) : undefined} />}
         {tab === 'updates' && <InventoryTable headers={['Update / KB', 'Description', 'Installed on']}
           rows={(host.payload.updates || []).map((item) => [item.kb, item.description, item.installed_on])}
           empty="No updates recorded for this inventory" />}

@@ -13,7 +13,7 @@ from app.core.config import settings
 from app.core.security import decrypt_secret
 from app.db.database import SessionLocal, scan_lock_engine
 from app.db.models import Asset, Credential, Scan, ScanTaskRun, ScanTaskTarget, utcnow
-from app.domain.task_credentials import task_credential_ids
+from app.domain.task_credentials import credential_platform, task_credential_ids
 from app.services.scan_queue import _finish_scan, _try_asset_lock, claim_scan
 from app.services.scan_service import ScanResult
 
@@ -68,15 +68,20 @@ async def claim(data: ClaimRequest, segment: Annotated[str, Depends(authorize_wo
         asset = await db.get(Asset, scan.asset_id)
         if asset.segment != segment:
             raise HTTPException(409, "Asset segment changed while claiming the job")
-        task = (await db.execute(select(ScanTaskRun.configuration, ScanTaskRun.task_id).join(
+        task = (await db.execute(select(ScanTaskRun.configuration, ScanTaskRun.task_id, ScanTaskTarget.ip_address).join(
             ScanTaskTarget, ScanTaskTarget.run_id == ScanTaskRun.id,
         ).where(ScanTaskTarget.scan_id == scan.id))).one_or_none()
         configuration = task.configuration if task else None
         ids = task_credential_ids(configuration or {"credential_id": asset.credential_id})
+        automatic = task is not None and configuration.get("platform") is None
+        if automatic and task.ip_address != asset.ip_address:
+            ids = []
         credentials = []
         for credential_id in ids:
             credential = await db.get(Credential, credential_id)
             if credential is None:
+                continue
+            if automatic and not asset.pending_discovery and credential_platform(credential.type) != asset.platform:
                 continue
             try:
                 secret = decrypt_secret(credential.encrypted_secret)
@@ -93,9 +98,9 @@ async def claim(data: ClaimRequest, segment: Annotated[str, Depends(authorize_wo
         return {
             "scan_id": scan.id, "correlation_id": scan.correlation_id, "attempt": scan.attempt,
             "task_id": task.task_id if task else None, "claim": scan.worker_claim, "started_at": scan.started_at,
-            "profile": scan.profile, "asset": {
+            "profile": scan.profile, "automatic_platform": automatic, "asset": {
                 "id": asset.id, "ip_address": asset.ip_address, "hostname": asset.hostname,
-                "platform": asset.platform, "segment": asset.segment,
+                "platform": asset.platform, "segment": asset.segment, "pending_discovery": asset.pending_discovery,
                 "portable_paths": (configuration or {}).get("portable_paths") or asset.portable_paths,
             }, "credentials": credentials,
         }

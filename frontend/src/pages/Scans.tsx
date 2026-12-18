@@ -6,6 +6,7 @@ import { useReload } from '../hooks/useReload';
 import { collectedScanStatuses, fmt, duration, formatStatus, statusClass } from '../utils/format';
 import { Empty } from '../components/common/Empty';
 import { Modal } from '../components/common/Modal';
+import { sortParams, useTableSort } from '../components/common/SortHeading';
 import { Pagination } from '../components/common/Pagination';
 import { TaskEditor } from '../components/scans/TaskEditor';
 import { TaskList } from '../components/scans/TaskList';
@@ -13,6 +14,7 @@ import { TargetModal } from '../components/scans/TargetModal';
 import { BulkScanResults } from '../components/scans/BulkScanResults';
 
 const LIMIT = 25;
+const completedStatuses = [...collectedScanStatuses, 'AUTH_FAILED', 'UNREACHABLE', 'TIMEOUT', 'FAILED', 'CANCELLED'];
 
 export function Scans() {
   const canScan = useAccess('scans:manage');
@@ -23,6 +25,7 @@ export function Scans() {
   const [running, setRunning] = useState<Scan[]>([]);
   const [status, setStatus] = useState('');
   const [offset, setOffset] = useState(0);
+  const { sort, heading } = useTableSort<'id' | 'target' | 'status' | 'started_at' | 'duration' | 'software_count'>(() => setOffset(0));
   const [total, setTotal] = useState(0);
   const [err, setErr] = useState('');
   const [notice, setNotice] = useState('');
@@ -39,7 +42,7 @@ export function Scans() {
     if (tab !== 'runs') return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const params = new URLSearchParams({ limit: String(LIMIT), offset: String(offset), status_group: 'collected', individual: 'true' });
+    const params = new URLSearchParams({ limit: String(LIMIT), offset: String(offset), status_group: 'completed', individual: 'true', ...sortParams(sort) });
     if (status) params.set('status', status);
     const load = async () => {
       try {
@@ -60,7 +63,7 @@ export function Scans() {
 
     void load();
     return () => { disposed = true; clearTimeout(timer); };
-  }, [reload, status, tab, offset]);
+  }, [reload, status, tab, offset, sort]);
 
   function switchTab(next: 'tasks' | 'runs' | 'schedules') {
     if (next === tab) return;
@@ -105,9 +108,6 @@ export function Scans() {
     }
   }
 
-  function openScan(id: number) {
-    void api<Scan>(`/scans/${id}`).then(setSelectedRun).catch((error: Error) => setErr(error.message));
-  }
   return (
     <>
       <div className="page-head">
@@ -131,12 +131,12 @@ export function Scans() {
           </div>
           {tab === 'runs' && <button onClick={() => downloadScanLog().catch((e) => setErr(e.message))}>Download scan log</button>}
           {tab === 'runs' && <select aria-label="Filter by status" value={status} onChange={(e) => { setStatus(e.target.value); setOffset(0); }}>
-            <option value="">All collected results</option>
-            {collectedScanStatuses.map((value) => <option key={value} value={value}>{formatStatus(value)}</option>)}
+            <option value="">All completed runs</option>
+            {completedStatuses.map((value) => <option key={value} value={value}>{formatStatus(value)}</option>)}
           </select>}
         </div>
         {tab !== 'runs' ? <TaskList key={`${tab}:${taskListKey}`} refresh={reload} selectedId={selectedTask}
-          onSelect={setSelectedTask} onChange={bump} scheduled={tab === 'schedules'} onScan={openScan} onBatch={setSelectedBatch}
+          onSelect={setSelectedTask} onChange={bump} scheduled={tab === 'schedules'} onBatch={setSelectedBatch}
           onEditSchedule={canManageAssets ? (asset) => { setEditSchedule(asset); setModal('schedule'); } : undefined}
           onRemoveSchedule={canManageAssets ? removeSchedule : undefined} /> : <>
         {canScan && running.length > 0 && <details className="active-scans">
@@ -149,7 +149,8 @@ export function Scans() {
         </details>}
         <div className="table-wrap workspace-table">
           <table className="compact-table">
-              <thead><tr><th>Run</th><th>Target</th><th>Status</th><th>Started</th><th>Duration</th><th>Software</th></tr></thead>
+              <thead><tr>{heading('id', 'Run')}{heading('target', 'Target')}{heading('status', 'Status')}
+                {heading('started_at', 'Started')}{heading('duration', 'Duration')}{heading('software_count', 'Software')}</tr></thead>
               <tbody>
                 {rows.map((run) => (
                   <tr key={run.id}>
@@ -161,7 +162,7 @@ export function Scans() {
                     <td>{fmt(run.started_at)}</td><td>{duration(run)}</td><td>{run.software_count}</td>
                   </tr>
                 ))}
-                {!rows.length && <tr><td colSpan={6}><Empty text="No collected runs" /></td></tr>}
+                {!rows.length && <tr><td colSpan={6}><Empty text="No completed runs" /></td></tr>}
               </tbody>
           </table>
         </div>
@@ -181,7 +182,7 @@ export function Scans() {
           <dl><dt>Started</dt><dd>{fmt(selectedRun.started_at)}</dd>
             <dt>Finished</dt><dd>{fmt(selectedRun.finished_at)}</dd>
             <dt>Collectors succeeded</dt><dd>{selectedRun.collectors_ok}/{selectedRun.collectors_ok + selectedRun.collectors_failed}</dd></dl>
-
+          {selectedRun.error && <p className="task-error">{selectedRun.error}</p>}
         </div>
       </Modal>}
       {selectedBatch !== undefined && <BulkScanResults batchId={selectedBatch} onClose={() => setSelectedBatch(undefined)} />}

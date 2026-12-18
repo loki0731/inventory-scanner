@@ -3,6 +3,7 @@ import { api } from '../api/client';
 import { Empty } from '../components/common/Empty';
 import { Field } from '../components/common/Field';
 import { Modal } from '../components/common/Modal';
+import { sortParams, sortRows, useTableSort } from '../components/common/SortHeading';
 import { Pagination } from '../components/common/Pagination';
 import { PasswordPair } from '../components/common/PasswordPair';
 import { useReload } from '../hooks/useReload';
@@ -26,6 +27,10 @@ export function Access() {
   const [permissions, setPermissions] = useState<string[]>([]);
   const [users, setUsers] = useState<User[]>([]);
   const [offset, setOffset] = useState(0);
+  const userSort = useTableSort<'username' | 'role' | 'status'>(() => setOffset(0));
+  const roleSort = useTableSort<'name' | 'permissions'>();
+  const orderedRoles = sortRows(roles, roleSort.sort, (role, field) => field === 'name'
+    ? role.name : role.permissions.map((permission) => labels[permission] ?? permission).join(', '));
   const [total, setTotal] = useState(0);
   const [roleEditor, setRoleEditor] = useState<Role | null | false>(false);
   const [userEditor, setUserEditor] = useState<User | null>();
@@ -34,9 +39,10 @@ export function Access() {
 
   useEffect(() => {
     let current = true;
+    const params = new URLSearchParams({ limit: String(LIMIT), offset: String(offset), ...sortParams(userSort.sort) });
     Promise.all([
       api<{ items: Role[]; permissions: string[] }>('/access/roles'),
-      api<{ items: User[]; total: number }>(`/access/users?limit=${LIMIT}&offset=${offset}`),
+      api<{ items: User[]; total: number }>(`/access/users?${params}`),
     ]).then(([rolePage, userPage]) => {
       if (current) {
         setRoles(rolePage.items); setPermissions(rolePage.permissions);
@@ -44,7 +50,7 @@ export function Access() {
       }
     }).catch((e) => { if (current) setError(e.message); });
     return () => { current = false; };
-  }, [offset, revision]);
+  }, [offset, revision, userSort.sort]);
 
   async function remove(role: Role) {
     if (!confirm(`Delete role "${role.name}"? Users with this role will lose its permissions.`)) return;
@@ -70,7 +76,7 @@ export function Access() {
       </div></div>
       <div className="table-wrap">
         {tab === 'users' ? <table className="compact-table">
-          <thead><tr><th>Username</th><th>Role</th><th>Status</th><th aria-label="Actions" /></tr></thead>
+          <thead><tr>{userSort.heading('username', 'Username')}{userSort.heading('role', 'Role')}{userSort.heading('status', 'Status')}<th aria-label="Actions" /></tr></thead>
           <tbody>{users.map((user) => <tr key={user.id}>
             <td>{user.username}</td><td>{roles.find((role) => role.id === user.role_id)?.name ?? 'Unassigned'}</td>
             <td>{!user.approved_at ? 'Pending approval' : user.enabled && user.role_id ? 'Active' : 'Inactive'}</td>
@@ -79,8 +85,8 @@ export function Access() {
           {!users.length && <tr><td colSpan={4}><Empty text="No registered users" /></td></tr>}
           </tbody>
         </table> : <table className="compact-table">
-          <thead><tr><th>Role</th><th>Permissions</th><th aria-label="Actions" /></tr></thead>
-          <tbody>{roles.map((role) => <tr key={role.id}>
+          <thead><tr>{roleSort.heading('name', 'Role')}{roleSort.heading('permissions', 'Permissions')}<th aria-label="Actions" /></tr></thead>
+          <tbody>{orderedRoles.map((role) => <tr key={role.id}>
             <td>{role.name}</td>
             <td>{role.permissions.map((permission) => labels[permission] ?? permission).join(', ') || '—'}</td>
             <td><div className="compact-actions">

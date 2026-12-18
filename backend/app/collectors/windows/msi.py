@@ -69,11 +69,12 @@ $results = foreach ($pc in $products) {
         $vendor  = $installer.ProductInfo($pc, 'Publisher')
         $lang    = $installer.ProductInfo($pc, 'Language')
         $pkgcode = try { $installer.ProductInfo($pc, 'PackageCode') } catch { '' }
+        $location = try { $installer.ProductInfo($pc, 'InstallLocation') } catch { '' }
         $state   = $installer.ProductState($pc)
         if ($state -eq 5 -and $name) {
             [pscustomobject]@{
                 Name=$name; Version=$version; Vendor=$vendor
-                ProductCode=$pc; PackageCode=$pkgcode; Language=$lang
+                ProductCode=$pc; PackageCode=$pkgcode; Language=$lang; InstallLocation=$location
             }
         }
     } catch {}
@@ -146,6 +147,7 @@ else { Write-Output '[]' }
                     "product_code": product_code or None,
                     "package_code": x.get("PackageCode") or None,
                     "language": x.get("Language") or None,
+                    "install_location": x.get("InstallLocation") or None,
                 },
             ))
             added += 1

@@ -29,7 +29,7 @@ export type ReportConfig = {
   options: DocumentOptions; software_mode: string; include_removed: boolean; matrix_products: string[]; matrix_value: string;
 };
 export type Preview = { columns: string[]; rows: (string | number | boolean | null)[][];
-  statistics: Record<'assets' | 'installations' | 'products' | 'vendors' | 'rows', number>; groups: string[]; offset: number };
+  statistics: { rows: number; assets: number; [key: string]: number }; groups: string[]; offset: number };
 
 export const layouts: Record<string, string> = {
   detail: 'Details', by_installation: 'By installation', by_asset: 'By asset',
@@ -43,7 +43,7 @@ export const operators: Record<string, string> = {
 };
 export const categories: Record<string, string> = {
   asset: 'Assets', software: 'Software', hardware: 'Hardware', network: 'Network',
-  audit: 'Audit events', change: 'Changes', group: 'Software groups', count: 'Counts',
+  audit: 'Audit events', change: 'Changes', group: 'Software groups', user: 'Users', count: 'Counts',
 };
 export const emptyGroup = (): Group => ({ kind: 'group', operator: 'AND', conditions: [] });
 export const lines = (value: string) => value.split('\n').map((entry) => entry.trim()).filter(Boolean);

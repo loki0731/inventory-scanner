@@ -37,6 +37,80 @@ async def preview(client, payload, **params):
     return response.json()
 
 
+async def test_users_report_scope_filters_sort_and_exports(client, postgres):
+    from app.db.models import Scan
+
+    windows = await host(postgres, "windows-host", "Office", "default")
+    linux = await host(postgres, "linux-host", "Plant", "default")
+    legacy = await host(postgres, "legacy-host", "Office", "default")
+    await host(postgres, "without-inventory", "Office", "default")
+    now = utcnow()
+    async with postgres[0].begin() as db:
+        (await db.get(Asset, linux)).platform = "linux"
+        for asset_id, payload in [
+            (windows, {"users": {
+                "status": "PARTIAL", "collected_at": now.isoformat(), "retained": True,
+                "items": [
+                    {"name": r"DOMAIN\analyst", "account_type": "domain", "sid": "S-1-5-21-9-1001", "enabled": True},
+                    {"name": "local-admin", "account_type": "local", "sid": "S-1-5-21-9-1002", "enabled": False},
+                ],
+            }}),
+            (linux, {"users": {
+                "status": "SUCCESS", "collected_at": now.isoformat(), "retained": False,
+                "items": [{"name": "operator", "account_type": "local", "uid": 1000, "gid": 100, "shell": "/bin/bash"}],
+            }}),
+            (legacy, {"local_users": {
+                "status": "SUCCESS", "items": [{"name": "legacy", "sid": "S-1-5-21-9-1003"}],
+            }}),
+        ]:
+            scan_record = Scan(asset_id=asset_id, status="SUCCESS", started_at=now, finished_at=now)
+            db.add(scan_record)
+            await db.flush()
+            db.add(InventorySnapshot(asset_id=asset_id, scan_id=scan_record.id, collected_at=now,
+                                     payload=payload, fingerprint="users-fixture"))
+
+    metadata = (await client.get(BASE + "/fields")).json()
+    assert "user.name" in metadata["sources"]["users"]["layouts"]["detail"]["default_columns"]
+    assert "user.name" in metadata["sources"]["users"]["filters"]
+    assert "user.name" not in metadata["sources"]["assets"]["filters"]
+
+    payload = config(["asset.hostname", "user.name", "user.account_type", "user.enabled", "user.sid",
+                      "user.uid", "user.gid", "user.shell", "user.collection_status", "user.retained"],
+                     data_source="users", layout="detail", sorting=[{"field": "user.name"}])
+    result = await preview(client, payload)
+    assert result["statistics"] == {"rows": 4, "assets": 3}
+    by_name = {row[1]: row for row in result["rows"]}
+    assert by_name["operator"] == ["linux-host", "operator", "local", None, None, 1000, 100,
+                                   "/bin/bash", "SUCCESS", False]
+    assert by_name[r"DOMAIN\analyst"] == ["windows-host", r"DOMAIN\analyst", "domain", True,
+                                            "S-1-5-21-9-1001", None, None, None, "PARTIAL", True]
+    assert by_name["legacy"][2] == "local"
+
+    scoped = {**payload, "scope": {"type": "selected_assets", "asset_ids": [windows]},
+              "filters": {"conditions": [condition("user.enabled", "false")]}}
+    assert [row[1] for row in (await preview(client, scoped))["rows"]] == ["local-admin"]
+    assert (await preview(client, payload, sort_column=1, direction="desc", limit=1))["rows"][0][1] == "operator"
+    grouped = await preview(client, {**payload, "group_by": "asset.hostname"})
+    assert grouped["groups"] == ["legacy-host", "linux-host", "windows-host", "windows-host"]
+
+    dated = config(["user.name", "user.collected_at"], data_source="users", layout="detail",
+                   scope={"type": "selected_assets", "asset_ids": [linux]},
+                   filters={"conditions": [condition("user.collected_at", now.date().isoformat(), "gte")]})
+    assert (await preview(client, dated))["rows"][0][0] == "operator"
+
+    for format, magic in [("xlsx", b"PK"), ("docx", b"PK"), ("pdf", b"%PDF-")]:
+        response = await client.post(BASE + "/download", json={**payload, "format": format})
+        assert response.status_code == 200, response.text
+        assert response.content.startswith(magic)
+        if format == "xlsx":
+            sheet = load_workbook(BytesIO(response.content))["Report"]
+            assert list(sheet.values)[0][1] == "Username"
+            assert {row[1] for row in list(sheet.values)[1:]} == set(by_name)
+        elif format == "docx":
+            document = Document(BytesIO(response.content))
+            assert {row.cells[1].text for row in document.tables[-1].rows[1:]} == set(by_name)
+
+
 async def test_nested_predicates_mac_and_preview_export(client, postgres, monkeypatch):
     east, west = await fixtures(postgres, monkeypatch)
     async with postgres[0].begin() as db:
@@ -113,6 +187,13 @@ async def test_layouts_groups_relation_and_matrix(client, postgres, monkeypatch)
     result = await preview(client, config(["asset.hostname"], layout="matrix", matrix_products=[chrome]))
     assert result["columns"] == ["Hostname", "Google Chrome"]
     assert dict(result["rows"]) == {"east": "131.0", "west": "130.0", "unknown": "Unknown"}
+    matrix_config = config(["asset.hostname"], layout="matrix", matrix_products=[chrome])
+    assert (await preview(client, matrix_config, sort_column=1, direction="asc", limit=1, offset=1))["rows"] == [
+        ["east", "131.0"],
+    ]
+    grouped = config(["software.vendor", "software.name"], group_by="software.vendor")
+    sorted_groups = await preview(client, grouped, sort_column=0, direction="desc")
+    assert sorted_groups["groups"] == ["Mozilla", "Google", "Google", "Google", "Google"]
     result = await client.post(BASE + "/preview", json=config(["asset.hostname"], filters={"conditions": [
         condition("software.version", "1.0-beta", "lt"),
     ]}))

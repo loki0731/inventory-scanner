@@ -72,6 +72,7 @@ export function GroupEditor({ group, copy, onClose, onSaved }: {
   const [name, setName] = useState((group?.name || '') + (copy ? ' (copy)' : ''));
   const [description, setDescription] = useState(group?.description || '');
   const [color, setColor] = useState(group?.color || '#64748b');
+  const [assetLabel, setAssetLabel] = useState(group?.definition.asset_label ?? false);
   const [type, setType] = useState(group?.definition.type || 'static');
   const [products, setProducts] = useState(group?.definition.products || []);
   const [vendors, setVendors] = useState(group?.definition.vendors || []);
@@ -84,7 +85,7 @@ export function GroupEditor({ group, copy, onClose, onSaved }: {
     setBusy(true); setError(''); setPreview(undefined);
     try {
       const body = JSON.stringify({ name: name.trim() || (previewOnly ? 'Preview' : ''), description, color,
-        type, products, vendors, rules: type === 'dynamic' ? cleanRules(rules) : [], logic });
+        type, products, vendors, rules: type === 'dynamic' ? cleanRules(rules) : [], logic, asset_label: assetLabel });
       if (previewOnly) {
         setPreview(await api<Page>('/software/groups/preview', { method: 'POST', body }));
       } else {
@@ -104,6 +105,10 @@ export function GroupEditor({ group, copy, onClose, onSaved }: {
           <option value="static">Static</option><option value="dynamic">Dynamic</option></select></label>
       </div>
       <label>Description <textarea rows={2} maxLength={4000} value={description} onChange={(e) => setDescription(e.target.value)} /></label>
+      <label className="registry-checkbox">
+        <input type="checkbox" checked={assetLabel} onChange={(e) => setAssetLabel(e.target.checked)} />
+        Show as asset label
+      </label>
       <div className="registry-pickers">
         <MemberPicker view="products" selected={products} onChange={setProducts} />
         <MemberPicker view="vendors" selected={vendors} onChange={setVendors} />

@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react';
 import { api } from '../../api/client';
-import { Credential, ScanTask } from '../../types';
+import { Asset, Credential } from '../../types';
 import { Field } from '../common/Field';
 
 const PAGE_SIZE = 500;
 
 export function CredentialPicker({ platform, selected, onChange }: {
-  platform: ScanTask['platform'];
+  platform?: Asset['platform'];
   selected: number[];
   onChange: (ids: number[]) => void;
 }) {
@@ -31,7 +31,6 @@ export function CredentialPicker({ platform, selected, onChange }: {
   }, []);
 
   const items = credentials ?? [];
-  const isCompatible = (item: Credential) => (item.type === 'winrm_password') === (platform === 'windows');
   return <div className="full task-credential-select">
     <Field label="Credentials">
       <select value="" disabled={!items.length} onChange={(e) => {
@@ -42,9 +41,9 @@ export function CredentialPicker({ platform, selected, onChange }: {
         {[false, true].map((windows) => {
           const group = items.filter((item) => (item.type === 'winrm_password') === windows);
           return group.length > 0 && <optgroup key={String(windows)} label={windows ? 'Windows / WinRM' : 'Linux / SSH'}
-            disabled={(platform === 'windows') !== windows}>
+            disabled={platform !== undefined && (platform === 'windows') !== windows}>
             {group.map((item) => <option key={item.id} value={item.id}
-              disabled={!isCompatible(item) || selected.includes(item.id)}>
+              disabled={selected.includes(item.id)}>
               {item.name} · {item.username}{item.project ? ` · ${item.project}` : ''}
             </option>)}
           </optgroup>;

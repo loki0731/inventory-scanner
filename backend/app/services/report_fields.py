@@ -8,7 +8,7 @@ from app.services.software_report import ReportFormat
 from app.services.audit_query import AuditQuery
 
 Source = Literal["assets", "software_installations", "software_catalog", "software_groups",
-                 "hardware", "network_interfaces", "software_changes", "audit_log"]
+                 "hardware", "network_interfaces", "users", "software_changes", "audit_log"]
 Layout = Literal["by_installation", "by_asset", "by_product", "by_version", "by_vendor", "matrix", "detail"]
 Operator = Literal["eq", "ne", "contains", "not_contains", "starts_with", "ends_with", "in",
                    "not_in", "empty", "not_empty", "gt", "gte", "lt", "lte", "between", "in_subnet"]
@@ -21,6 +21,7 @@ SOURCES = {
     "software_groups": ("Software Groups", ("detail",)),
     "hardware": ("Hardware Inventory", ("by_asset",)),
     "network_interfaces": ("Network Interfaces", ("detail",)),
+    "users": ("Users", ("detail",)),
     "software_changes": ("Software Changes", ("detail",)),
 }
 DEFAULTS = {
@@ -35,6 +36,9 @@ DEFAULTS = {
     "software_groups": ["group.name", "group.type", "count.assets", "count.installations"],
     "hardware": ["asset.hostname", "hardware.cpu", "hardware.ram"],
     "network_interfaces": ["asset.hostname", "network.name", "network.addresses", "network.mac"],
+    "users": ["asset.hostname", "asset.ip", "user.name", "user.account_type", "user.enabled",
+              "user.sid", "user.uid", "user.gid", "user.shell", "user.collection_status",
+              "user.collected_at", "user.retained"],
 }
 
 EQ = ("eq", "ne", "in", "not_in", "empty", "not_empty")
@@ -46,7 +50,7 @@ OPERATORS = {
     "version": EQ + TEXT + ORDER, "boolean": ("eq", "ne", "empty", "not_empty"),
 }
 
-ASSET_LAYOUTS = {"by_asset", "by_installation", "matrix", "network_interfaces", "software_changes"}
+ASSET_LAYOUTS = {"by_asset", "by_installation", "matrix", "network_interfaces", "users", "software_changes"}
 INSTALL_LAYOUTS = {"by_installation", "software_changes"}
 SUMMARY_LAYOUTS = {"by_asset", "by_product", "by_version", "by_vendor", "software_groups"}
 
@@ -123,6 +127,18 @@ register("network", "network", {"network_interfaces"}, [
     ("mac", "Interface MAC address", "text", "interface_mac"),
     ("subnets", "Interface subnets", "list", "interface_subnets"),
 ])
+register("user", "user", {"users"}, [
+    ("name", "Username", "text", "username", {"users"}, 2),
+    ("account_type", "Account type", "text", "account_type"),
+    ("enabled", "Account enabled", "boolean", "user_enabled"),
+    ("sid", "SID", "text", "user_sid", {"users"}, 3),
+    ("uid", "UID", "number", "user_uid"),
+    ("gid", "GID", "number", "user_gid"),
+    ("shell", "Login shell", "text", "login_shell"),
+    ("collection_status", "Users collection status", "text", "users_status"),
+    ("collected_at", "Users collected at (UTC)", "date", "users_collected_at"),
+    ("retained", "Includes retained users", "boolean", "users_retained"),
+])
 register("software", "software", INSTALL_LAYOUTS, [
     ("product_id", "Product identifier", "text", "product_id", set()),
     ("vendor_id", "Vendor identifier", "text", "vendor_id", set()),
@@ -178,6 +194,8 @@ def filter_domains(source):
         shared.add("network")
     if source == "software_groups":
         shared.add("group")
+    if source == "users":
+        shared.add("user")
     return shared
 
 

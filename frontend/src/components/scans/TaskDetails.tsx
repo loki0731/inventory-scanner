@@ -6,6 +6,7 @@ import { fmt, formatSchedule, formatStatus, isCollectedScan, statusClass } from 
 import { ConnectionResults, hasSuccessfulConnection } from './ConnectionResults';
 import { Empty } from '../common/Empty';
 import { Pagination } from '../common/Pagination';
+import { sortRows, useTableSort } from '../common/SortHeading';
 
 const PAGE_SIZE = 25;
 const MAX_CHECK_TARGETS = 10;
@@ -30,6 +31,7 @@ export function TaskDetails({ task, onEdit, onRerun }: {
   const [run, setRun] = useState<ScanTaskRun & { targets_results: ScanTargetResult[] }>();
   const [filter, setFilter] = useState('attempted');
   const [offset, setOffset] = useState(0);
+  const resultSort = useTableSort<'address' | 'status' | 'count' | 'finished'>(() => setOffset(0));
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
   const [checkTargets, setCheckTargets] = useState<string[]>([]);
@@ -106,6 +108,10 @@ export function TaskDetails({ task, onEdit, onRerun }: {
   const currentRun = run?.id === runId ? run : undefined;
   const collectedResults = currentRun?.targets_results ?? [];
   const results = collectedResults.filter((item) => filter === 'attempted' ? item.status !== 'SKIPPED' : !filter || item.status === filter);
+  const sortedResults = sortRows(results, resultSort.sort, (item, field) => ({
+    address: item.ip_address, status: formatStatus(item.status), count: item.result.software_count,
+    finished: item.result.finished_at ? Date.parse(item.result.finished_at) : undefined,
+  })[field]);
   const statuses = [...new Set(collectedResults.map((item) => item.status))].sort();
   const pageOffset = Math.min(offset, Math.max(0, Math.floor((results.length - 1) / PAGE_SIZE) * PAGE_SIZE));
   const active = Boolean(latest?.counts.RUNNING || latest?.counts.QUEUED);
@@ -123,7 +129,7 @@ export function TaskDetails({ task, onEdit, onRerun }: {
       </div>
       <dl className="task-configuration">
         <dt>Configured targets</dt><dd><code>{task.targets}</code></dd>
-        <dt>Platform</dt><dd>{task.platform === 'windows' ? 'Windows / WinRM' : 'Linux / SSH'}</dd>
+        <dt>Platform</dt><dd>{task.platform ? (task.platform === 'windows' ? 'Windows / WinRM' : 'Linux / SSH') : 'Automatic'}</dd>
         <dt>Profile</dt><dd>{formatStatus(task.profile || 'full_inventory')}</dd>
         <dt>Segment</dt><dd>{task.segment || 'default'}</dd>
         <dt>Weekly schedule</dt><dd>{formatSchedule(task.schedule ?? null)}</dd>
@@ -187,9 +193,10 @@ export function TaskDetails({ task, onEdit, onRerun }: {
         {checks && <ConnectionResults items={checks} />}
         <div className="table-wrap">
           <table className="compact-table">
-            <thead><tr><th>IP address</th><th>Status</th><th>Collected</th><th>Finished</th></tr></thead>
+            <thead><tr>{resultSort.heading('address', 'IP address')}{resultSort.heading('status', 'Status')}
+              {resultSort.heading('count', 'Collected')}{resultSort.heading('finished', 'Finished')}</tr></thead>
             <tbody>
-              {results.slice(pageOffset, pageOffset + PAGE_SIZE).map((item) => {
+              {sortedResults.slice(pageOffset, pageOffset + PAGE_SIZE).map((item) => {
                 const attempts = item.result.credential_attempts?.filter((attempt) =>
                   attempt.stages ? hasSuccessfulConnection(attempt.stages) : isCollectedScan(attempt.status)) ?? [];
                 const stages = item.result.stage_events ?? [];

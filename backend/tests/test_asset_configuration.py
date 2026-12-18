@@ -300,6 +300,70 @@ async def test_portable_file_coverage_and_configured_path():
     assert inventory.coverage["filesystem"]["paths"][0]["path"] == path
 
 
+async def test_removable_storage_is_reported_but_not_inventoried():
+    import json
+    from app.collectors.windows.filesystem import WindowsFilesystemCollector
+    from app.domain.inventory import RawInventory
+    from app.normalization.normalizer import normalize
+
+    devices = [
+        {"name": "C:", "type": "Fixed", "bus": "NVMe", "removable": False, "software_scan": True},
+        {"name": "E:", "type": "USB", "bus": "USB", "removable": True, "software_scan": False},
+    ]
+
+    class Connection:
+        async def run(self, command):
+            assert "Get-Disk" in command
+            assert "Get-PSDrive" not in command
+            return json.dumps({
+                "software": [
+                    {"ProductName": "Internal app", "Path": r"C:\Tools\main.exe", "ProductVersion": "1.0"},
+                    {"ProductName": "Flash app", "Path": r"e:\Tools\main.exe", "ProductVersion": "1.0"},
+                ],
+                "storage_devices": devices,
+            })
+
+    inventory = RawInventory()
+    await WindowsFilesystemCollector().collect(Connection(), inventory)
+    snapshot = normalize(inventory)
+    assert snapshot["storage"]["devices"] == devices
+    assert [row["name"] for row in snapshot["software"]] == ["Internal app"]
+
+
+async def test_installed_user_application_requires_shortcut_and_local_appdata():
+    import json
+    from app.collectors.windows.user_apps import WindowsUserAppsCollector
+    from app.domain.inventory import CollectionStatus, RawInventory
+    from app.domain.software_policy import WINDOWS_APPLICATION_SOURCES
+    from app.normalization.normalizer import normalize
+    from app.services.software_aggregation import consolidate_software
+
+    profile = r"C:\Users\analyst"
+    shortcut = profile + r"\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Notion.lnk"
+    record = {
+        "ProductName": "Notion", "Version": "4.0", "Publisher": "Notion Labs",
+        "Path": profile + r"\AppData\Local\Programs\Notion\Notion.exe",
+        "Shortcut": shortcut, "Profile": profile,
+    }
+
+    class Connection:
+        async def run(self, command):
+            assert "Win32_UserProfile" in command
+            assert "CreateShortcut" in command
+            assert "Test-LocalStoragePath" in command
+            return json.dumps([record,
+                {**record, "ProductName": "USB", "Path": r"G:\Tool.exe"},
+                {**record, "ProductName": "Installer", "Path": profile + r"\AppData\Local\BAS-W\BasWSetup_x64.exe"},
+                {**record, "ProductName": "No shortcut", "Shortcut": ""},
+            ])
+
+    inventory = RawInventory(application_sources=WINDOWS_APPLICATION_SOURCES)
+    assert await WindowsUserAppsCollector().collect(Connection(), inventory) == CollectionStatus.PARTIAL
+    result = consolidate_software(normalize(inventory)["software"])
+    assert [row["name"] for row in result] == ["Notion"]
+    assert result[0]["sources"] == ["user_app"]
+
+
 async def test_connection_timeout_has_exact_stage(monkeypatch):
     from app.db.models import Asset, Credential
     from app.services import connection_check

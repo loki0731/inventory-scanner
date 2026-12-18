@@ -8,6 +8,7 @@ import { AssetTable } from '../components/assets/AssetTable';
 import { AssetModal } from '../components/assets/AssetModal';
 import { AssetDetails } from '../components/assets/AssetDetails';
 import { Loader } from '../components/common/Loader';
+import { sortParams, useTableSort } from '../components/common/SortHeading';
 import { Pagination } from '../components/common/Pagination';
 import { BulkDelete, useRowSelection } from '../components/common/BulkDelete';
 import { ProjectHostPicker } from '../components/assets/ProjectHostPicker';
@@ -27,6 +28,7 @@ export function Assets({ projectName }: { projectName?: string }) {
   const [project, setProject] = useState<string | null>(projectName ?? null);
   const [search, setSearch] = useState('');
   const [offset, setOffset] = useState(0);
+  const { sort, heading } = useTableSort<'hostname' | 'labels' | 'platform' | 'last_scan_at'>(() => setOffset(0));
   const [limit, setLimit] = useState(25);
   const [modal, setModal] = useState<Asset | null | false>(false);
   const [picking, setPicking] = useState(false);
@@ -47,7 +49,7 @@ export function Assets({ projectName }: { projectName?: string }) {
   useEffect(() => {
     let current = true;
     setLoading(true);
-    const params = new URLSearchParams({ q: search.trim(), limit: String(limit), offset: String(offset) });
+    const params = new URLSearchParams({ q: search.trim(), limit: String(limit), offset: String(offset), ...sortParams(sort) });
     if (project !== null) params.set('project', project);
     const timer = setTimeout(() => {
       api<{ items: Asset[]; total: number }>(`/assets?${params}`)
@@ -64,7 +66,7 @@ export function Assets({ projectName }: { projectName?: string }) {
         .finally(() => { if (current) setLoading(false); });
     }, search ? 180 : 0);
     return () => { current = false; clearTimeout(timer); };
-  }, [reload, search, project, offset, limit]);
+  }, [reload, search, project, offset, limit, sort]);
 
   const chooseProject = (name: string | null) => { setProject(name); setOffset(0); selection.clear(); };
   async function remove(asset: Asset) {
@@ -125,7 +127,7 @@ export function Assets({ projectName }: { projectName?: string }) {
           {canManage && <BulkDelete selection={selection} resource="assets" path={(id) => `/assets/${id}`}
             consequence="Deleting an asset removes its inventory history from the workspace." onDeleted={bump} />}
           {loading ? <Loader /> : (
-            <AssetTable rows={rows} selection={canManage ? selection : undefined} onEdit={canManage ? setModal : undefined} onDelete={canManage ? remove : undefined} onInventory={(a) => canInventory ? navigate(`/assets/${a.id}/inventory${projectName === undefined ? '' : `?${new URLSearchParams({ project: projectName })}`}`) : navigate(`/assets/${a.id}`)} />
+            <AssetTable rows={rows} heading={heading} selection={canManage ? selection : undefined} onEdit={canManage ? setModal : undefined} onDelete={canManage ? remove : undefined} onInventory={(a) => canInventory ? navigate(`/assets/${a.id}/inventory${projectName === undefined ? '' : `?${new URLSearchParams({ project: projectName })}`}`) : navigate(`/assets/${a.id}`)} />
           )}
           <Pagination offset={offset} limit={limit} total={total} onPage={setOffset}
             onLimit={(size) => { setLimit(size); setOffset(0); }} />

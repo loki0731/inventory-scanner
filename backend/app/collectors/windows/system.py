@@ -1,5 +1,6 @@
 import json
 from app.collectors.base import Collector
+from app.collectors.windows.storage import STORAGE_PS
 from app.domain.inventory import RawInventory
 
 
@@ -16,7 +17,7 @@ class WindowsSystemCollector(Collector):
 
     name = "windows.system"
 
-    _PS = (
+    _PS = STORAGE_PS + (
         "$ErrorActionPreference='SilentlyContinue';"
         "$o=Get-CimInstance Win32_OperatingSystem;"
         "$c=Get-CimInstance Win32_ComputerSystem;"
@@ -53,7 +54,7 @@ class WindowsSystemCollector(Collector):
         "  CPUCores=$c.NumberOfLogicalProcessors;"
         "  Serial=$b.SerialNumber;"
         "  IPAddress=$ip;"
-        "  UptimeSeconds=$uptime;Interfaces=$interfaces"
+        "  UptimeSeconds=$uptime;Interfaces=$interfaces;StorageDevices=$storageDevices"
         "} | ConvertTo-Json -Compress -Depth 5"
     )
 
@@ -81,6 +82,7 @@ class WindowsSystemCollector(Collector):
         s.ip_address = d.get("IPAddress")
         s.serial_number = d.get("Serial")
         s.network_interfaces = d.get("Interfaces") or []
+        s.storage_devices = d.get("StorageDevices")
         s.uptime_seconds = d.get("UptimeSeconds")
 
         cpu_name = d.get("CPUName") or ""

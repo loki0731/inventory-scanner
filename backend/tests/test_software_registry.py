@@ -83,6 +83,15 @@ async def test_global_catalog_and_combined_filters(client, postgres, monkeypatch
     assert chrome["versions"] == chrome["projects"] == chrome["assets"] == 2
     assert set(chrome["original_names"]) == {"Google Chrome", "google-chrome-stable"}
     assert any(row["name"] == "Google Chrome Beta" for row in products["items"])
+    for name, product_id in [("Zeta", chrome["id"]), ("Alpha", next(
+        row["id"] for row in products["items"] if row["name"] == "Google Drive"
+    ))]:
+        group = await client.post(BASE + "/groups", json={"name": name, "products": [product_id]})
+        assert group.status_code == 201, group.text
+    by_group = await query(client, view="products", sort="groups", descending=True, offset=1, limit=1)
+    assert [row["name"] for row in by_group["items"]] == ["Google Drive"]
+    group_list = await client.get(BASE + "/groups", params={"sort": "name", "direction": "desc", "limit": 1})
+    assert [row["name"] for row in group_list.json()["items"]] == ["Zeta"]
     installs = await query(client, product_id=chrome["id"], sort="version", descending=True, limit=1)
     assert installs["total"] == 2 and len(installs["items"]) == 1
     assert set(installs["items"][0]["sources"]) == {"registry"}
@@ -144,6 +153,192 @@ async def test_static_dynamic_group_aliases_and_copy(client, postgres, monkeypat
     result = await query(client, rules=[rule("vendor", "equals", "Alphabet")])
     assert result["total"] == 4 and result["items"][0]["original_vendor"] in {"Google LLC", "Google Inc."}
     assert (await client.delete(BASE + "/aliases", params={"kind": "vendor", "original": "Google"})).status_code == 204
+
+
+async def test_database_server_group_labels_require_installed_server_software(client, postgres, monkeypatch):
+    from app.db.models import DatabaseProductCatalog
+    from sqlalchemy import select
+
+    async with postgres[0]() as db:
+        products = (await db.scalars(select(DatabaseProductCatalog))).all()
+        assert len(products) == 12
+
+    asset = await host(postgres, "database-fixture", "Test", "default")
+    await scan(monkeypatch, asset, [
+        ("PostgreSQL", "1.0", "Example"),
+        ("MySQL Server", "1.0", "Example"),
+        ("MySQL Workbench", "1.0", "Example"),
+        ("Firebird Embedded", "1.0", "Example"),
+        ("Firebird", "1.0", "Example"),
+    ])
+    result = await client.get(f"/api/v1/assets/{asset}")
+    assert result.status_code == 200
+    assert {label["name"] for label in result.json()["software_labels"]} == {
+        "DB · PostgreSQL", "DB · MySQL Server",
+    }
+
+    portable = await host(postgres, "portable-fixture", "Test", "default")
+    await scan(monkeypatch, portable, [("Firebird Server", "1.0", "Example")], source="user_app")
+    result = await client.get(f"/api/v1/assets/{portable}")
+    assert result.status_code == 200
+    assert not result.json()["software_labels"]
+
+
+async def test_seeded_antivirus_groups_match_installation_names(client, postgres, monkeypatch):
+    metadata = await client.get(BASE + "/groups", params={"q": "AV ·"})
+    assert metadata.status_code == 200 and metadata.json()["total"] >= 8
+    assert all(group["definition"]["asset_label"] for group in metadata.json()["items"])
+    asset = await host(postgres, "inventory-fixture", "Test", "default")
+    await scan(monkeypatch, asset, [
+        ("Kaspersky Endpoint Security for Windows", "1.0", "Example"),
+        ("ESET Endpoint Security", "1.0", "Example"),
+        ("Kaspersky Security Center", "1.0", "Example"),
+    ])
+    result = await client.get(f"/api/v1/assets/{asset}")
+    assert result.status_code == 200
+    assert {label["name"] for label in result.json()["software_labels"]} == {
+        "AV · Kaspersky Endpoint Security", "AV · ESET Endpoint Security",
+    }
+
+
+async def test_opt_in_software_group_asset_labels(client, postgres, monkeypatch):
+    east, west = await fixtures(postgres, monkeypatch)
+    catalog = (await query(client, view="products"))["items"]
+    chrome = next(row["id"] for row in catalog if row["name"] == "Google Chrome")
+    first = await client.post(BASE + "/groups", json={
+        "name": "Browser", "products": [chrome], "asset_label": True,
+    })
+    second = await client.post(BASE + "/groups", json={
+        "name": "Office tools", "type": "dynamic", "asset_label": True,
+        "rules": [rule("name", "equals", "Google Chrome Beta")],
+    })
+    hidden = await client.post(BASE + "/groups", json={"name": "Products", "products": [chrome]})
+    assert first.status_code == second.status_code == hidden.status_code == 201
+    listing = await client.get("/api/v1/assets")
+    labels = {row["id"]: [item["name"] for item in row["software_labels"]] for row in listing.json()["items"]}
+    assert labels[east] == ["Browser", "Office tools"]
+    assert labels[west] == ["Browser"]
+    details = await client.get(f"/api/v1/assets/{east}")
+    assert [item["name"] for item in details.json()["software_labels"]] == labels[east]
+
+    await scan(monkeypatch, east, status="FAILED")
+    stale = (await client.get(f"/api/v1/assets/{east}")).json()["software_labels"]
+    assert all(item["stale"] for item in stale)
+
+    response = await client.patch(BASE + "/groups/" + str(first.json()["id"]), json={"asset_label": False})
+    assert response.status_code == 200 and not response.json()["definition"]["asset_label"]
+    details = await client.get(f"/api/v1/assets/{east}")
+    assert [item["name"] for item in details.json()["software_labels"]] == ["Office tools"]
+
+
+async def test_removable_software_no_longer_active_after_rescan(client, postgres, monkeypatch):
+    asset = await host(postgres, "storage-host", "Work", "default")
+    for detected in (False, True):
+        raw = RawInventory()
+        raw.system.platform = "windows"
+        raw.system.hostname = "storage-host"
+        raw.coverage["registry"] = {"status": "PARTIAL"}
+        if detected:
+            raw.system.storage_devices = [
+                {"name": "E:", "type": "USB", "removable": True, "software_scan": False},
+            ]
+        raw.software.append(SoftwareItem("USB app", "1.0", vendor="Example", source="registry",
+                                         ecosystem="windows", evidence={"install_location": r"E:\Tools\tool.exe"}))
+        raw.software.append(SoftwareItem("Disk app", "1.0", vendor="Example", source="registry",
+                                         ecosystem="windows", evidence={"install_location": r"C:\Tools\tool.exe"}))
+
+        async def collect(scan_id, _, started):
+            return queue.ScanResult("PARTIAL_SUCCESS", payload=normalize(
+                raw, scan_id=scan_id, started_at=started, status="PARTIAL_SUCCESS"))
+        monkeypatch.setattr(queue, "collect_scan", collect)
+        await queue.create_scan(asset)
+        assert await queue.process_next_scan(asyncio.Event())
+        names = {row["name"] for row in (await query(client, asset_id=asset))["items"]}
+        assert names == ({"Disk app"} if detected else {"Disk app", "USB app"})
+
+    removed = await query(client, asset_id=asset, active_only=False)
+    assert {row["name"]: row["status"] for row in removed["items"]} == {
+        "USB app": "REMOVED", "Disk app": "PRESENT",
+    }
+
+
+async def test_installed_application_policy_replaces_old_filesystem_observations(client, postgres, monkeypatch):
+    from pathlib import Path
+    from runpy import run_path
+    from sqlalchemy import select
+    from app.db.models import InventorySnapshot, Scan, Software
+    from app.services.scan_service import _upsert_current_inventory
+    from app.services.software_registry_projection import projected_rows, registry_update
+
+    asset = await host(postgres, "application-host", "Work", "default")
+    raw = RawInventory()
+    raw.system.platform = "windows"
+    raw.system.hostname = "application-host"
+    raw.coverage["registry"] = {"status": "PARTIAL"}
+    raw.coverage["filesystem"] = {"status": "PARTIAL"}
+    raw.system.storage_devices = [
+        {"name": "C:", "type": "Fixed", "removable": False, "software_scan": True},
+    ]
+    raw.software.extend([
+        SoftwareItem("BAS-W 1.0", "1.0", vendor="NTC CONTACT", source="registry", ecosystem="windows",
+                     evidence={"install_location": r"C:\Program Files\NTC CONTACT\BAS-W"}),
+        SoftwareItem("BAS-W", "1.0", vendor="NTC CONTACT", source="filesystem", ecosystem="windows",
+                     evidence={"path": r"G:\Tools\BasWSetup_x64.exe"}),
+        SoftwareItem("Flash Tool", "1.0", source="filesystem", ecosystem="windows",
+                     evidence={"path": r"G:\Tools\Tool.exe"}),
+    ])
+
+    # Seed the observations produced by an older release before running the data migration.
+    async with postgres[0].begin() as db:
+        now = utcnow()
+        scan_record = Scan(asset_id=asset, status="PARTIAL_SUCCESS", started_at=now, finished_at=now)
+        db.add(scan_record)
+        await db.flush()
+        payload = normalize(raw, scan_id=scan_record.id, started_at=now, status="PARTIAL_SUCCESS")
+        payload["software"] = [
+            {**row, "install_path": row["evidence"].get("install_location") or row["evidence"].get("path")}
+            for row in payload["software"]
+        ]
+        snapshot = InventorySnapshot(asset_id=asset, scan_id=scan_record.id, collected_at=now,
+                                     payload=payload, fingerprint="legacy")
+        db.add(snapshot)
+        await _upsert_current_inventory(db, asset, payload["software"], payload["coverage"])
+        rows = projected_rows(asset, payload, now)
+        await db.execute(registry_update(), list(rows.values()))
+
+    before = await query(client, asset_id=asset)
+    assert before["total"] == 2
+    assert next(row for row in before["items"] if row["name"] == "BAS-W")["sources"] == ["filesystem", "registry"]
+
+    migration = Path(__file__).resolve().parents[1] / "alembic/versions/0023_installed_application_inventory.py"
+    cleanup = run_path(str(migration))["update_active_inventory"]
+    async with postgres[0].begin() as db:
+        await db.run_sync(lambda session: cleanup(session.connection()))
+        assert {row.source for row in (await db.scalars(select(Software).where(
+            Software.asset_id == asset, Software.active.is_(True)
+        ))).all()} == {"registry"}
+        historical = (await db.scalars(select(InventorySnapshot).where(InventorySnapshot.asset_id == asset))).one()
+        assert {row["source"] for row in historical.payload["software"]} == {"registry", "filesystem"}
+
+    async def verify():
+        current = await query(client, asset_id=asset)
+        assert current["total"] == 1
+        assert current["items"][0]["name"] == "BAS-W"
+        assert current["items"][0]["sources"] == ["registry"]
+        result = await client.get(f"/api/v1/assets/{asset}/inventory")
+        assert result.status_code == 200
+        assert [row["sources"] for row in result.json()["software"]] == [["registry"]]
+
+    await verify()
+
+    # Simulate another result from an old collector without the policy marker.
+    async def collect(scan_id, _, started):
+        return queue.ScanResult("PARTIAL_SUCCESS", payload=normalize(
+            raw, scan_id=scan_id, started_at=started, status="PARTIAL_SUCCESS"))
+    monkeypatch.setattr(queue, "collect_scan", collect)
+    await queue.create_scan(asset)
+    assert await queue.process_next_scan(asyncio.Event())
+    await verify()
 
 
 async def test_projection_versions_failures_removal_reappearance(client, postgres, monkeypatch):

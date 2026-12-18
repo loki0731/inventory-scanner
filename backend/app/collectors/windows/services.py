@@ -21,6 +21,7 @@ import logging
 import re
 
 from app.collectors.base import Collector
+from app.collectors.windows.storage import STORAGE_PS, LOCAL_PATH_PS
 from app.domain.inventory import RawInventory, SoftwareItem
 
 logger = logging.getLogger(__name__)
@@ -57,7 +58,7 @@ def _is_microsoft(company: str | None) -> bool:
 class WindowsServicesCollector(Collector):
     name = "windows.services"
 
-    _PS = r"""
+    _PS = STORAGE_PS + LOCAL_PATH_PS + r"""
 $ErrorActionPreference='SilentlyContinue'
 
 $svcs = Get-CimInstance Win32_Service |
@@ -68,7 +69,7 @@ $svcs = Get-CimInstance Win32_Service |
         if ($path -match '^"?([^"]+\.exe)') { $path = $matches[1] }
         elseif ($path -match '^(\S+\.exe)') { $path = $matches[1] }
 
-        $vi = if (Test-Path $path) {
+        $vi = if (Test-LocalStoragePath $path) {
             try { [System.Diagnostics.FileVersionInfo]::GetVersionInfo($path) } catch { $null }
         } else { $null }
 
@@ -134,6 +135,9 @@ else { Write-Output '[]' }
                 "product_name": product_name,
                 "company": company,
             })
+
+            if inventory.application_sources is not None and "service" not in inventory.application_sources:
+                continue
 
             # В software добавляем только если:
             # - есть ProductName (это реальное приложение, а не системный компонент)

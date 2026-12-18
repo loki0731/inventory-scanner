@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import (BigInteger, Date, Numeric, Text, and_, case, cast, distinct, exists, false, func, literal, not_, or_, select, true, tuple_)
-from sqlalchemy.dialects.postgresql import ARRAY, INET, JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, INET, JSONB, array
 
 from app.db.models import Asset, ScanTaskRun, ScanTaskTarget
 from app.db.software_registry import aliases, changes, groups, installations
@@ -18,7 +18,7 @@ Operator = Literal["equals", "not_equals", "contains", "not_contains", "starts_w
 FieldName = Literal["name", "original_name", "vendor", "version", "architecture", "os", "project", "asset_group",
                     "ip", "hostname", "fqdn", "subnet", "sources", "package_manager", "last_successful_inventory",
                     "status", "freshness", "segment", "event_type", "detected_at", "path"]
-GROUP_FIELDS = {"name", "original_name", "vendor", "version", "os", "architecture", "package_manager"}
+GROUP_FIELDS = {"name", "original_name", "vendor", "version", "os", "architecture", "package_manager", "sources"}
 NUMERIC_VERSION = re.compile(r"[0-9]{1,12}(?:\.[0-9]{1,12}){0,15}", re.ASCII)
 
 
@@ -53,6 +53,7 @@ class GroupInput(BaseModel):
     name: str = Field(min_length=1, max_length=150)
     description: str = Field(default="", max_length=4000)
     color: str = Field(default="#64748b", pattern=r"^#[0-9a-fA-F]{6}$")
+    asset_label: bool = False
     type: Literal["static", "dynamic"] = "static"
     logic: Literal["AND", "OR"] = "AND"
     products: list[str] = Field(default_factory=list, max_length=500)
@@ -221,7 +222,7 @@ def membership(columns, definition):
     return and_(or_(condition, *includes), *excluded)
 
 
-def filtered_rows(selection, definition=None):
+def filtered_rows(selection, definition=None, *, cte_name="matched_software"):
     rows = inventory_base(selection.view == "changes", asset_dates=selection.view == "assets")
     columns = rows.c
     filters = [rule_predicate(columns, rule) for rule in selection.rules]
@@ -246,7 +247,7 @@ def filtered_rows(selection, definition=None):
             "versions": lambda: identifier(columns.product_id, columns.version, columns.architecture),
         }.get(selection.view, lambda: columns.id)
         filters.append(row_id().in_(selection.selected))
-    return select(rows).where(*filters).cte("matched_software")
+    return select(rows).where(*filters).cte(cte_name)
 
 
 def project_totals(rows, *group_columns):
@@ -285,7 +286,7 @@ def make_view(rows, view):
                   ).outerjoin(projects, projects.c.product_id == c.product_id).group_by(c.product_id, projects.c.projects)
 
 
-def ordered_view(rows, selection):
+def ordered_view(rows, selection, definitions=()):
     table = make_view(rows, selection.view).subquery()
     default = {"installations": "name", "assets": "hostname", "products": "name", "vendors": "vendor",
                "versions": "name", "changes": "detected_at"}[selection.view]
@@ -295,8 +296,20 @@ def ordered_view(rows, selection):
         numeric = numeric_version(sort)
         release_order = (numeric.desc() if descending else numeric.asc()).nulls_last()
         return select(table).order_by(release_order, sort.asc().nulls_last(), table.c.id)
-    query = select(table).order_by((sort.desc() if descending else sort.asc()).nulls_last(), table.c.id)
-    return query
+    query = select(table)
+    if selection.view == "products" and selection.sort == "groups":
+        if not definitions:
+            return query.order_by(table.c.id)
+        base = filtered_rows(Selection(), cte_name="group_sort_software")
+        names = array([case((func.bool_or(membership(base.c, group["definition"])), group["name"]))
+                       for group in definitions])
+        matches = select(base.c.product_id, func.nullif(func.array_to_string(names, ", "), "").label("names")
+                         ).group_by(base.c.product_id).subquery()
+        query = query.outerjoin(matches, matches.c.product_id == table.c.id)
+        sort = func.lower(matches.c.names)
+    elif sort.key in {"old_value", "new_value"}:
+        sort = cast(sort, Text)
+    return query.order_by((sort.desc() if descending else sort.asc()).nulls_last(), table.c.id)
 
 
 async def statistics(db, rows, history=False):
@@ -332,10 +345,17 @@ async def statistics(db, rows, history=False):
     return result
 
 
-async def group_memberships(db, rows):
+async def group_definitions(db):
+    return (await db.execute(select(groups).order_by(func.lower(groups.c.name), groups.c.id))).mappings().all()
+
+
+async def group_memberships(db, rows, definitions=None):
     """Match a page of products against groups using the same membership SQL."""
-    definitions = (await db.execute(select(groups))).mappings().all()
-    if not definitions or not rows:
+    if not rows:
+        return {}
+    if definitions is None:
+        definitions = await group_definitions(db)
+    if not definitions:
         return {}
     base = filtered_rows(Selection())
     ids = {row["id"] for row in rows}
@@ -346,6 +366,34 @@ async def group_memberships(db, rows):
     return {row["product_id"]: [{"id": group["id"], "name": group["name"], "color": group["color"]}
                                 for group in definitions if row[str(group["id"])]]
             for row in matches}
+
+
+async def asset_group_labels(db, asset_ids):
+    """Project opted-in groups onto assets using existing installation records."""
+    if not asset_ids:
+        return {}
+    definitions = (await db.execute(select(groups).where(
+        groups.c.definition["asset_label"].as_boolean().is_(True)
+    ).order_by(func.lower(groups.c.name), groups.c.id))).mappings().all()
+    if not definitions:
+        return {}
+    base = filtered_rows(Selection())
+    c = base.c
+    predicates = []
+    for group in definitions:
+        matches = membership(c, group["definition"])
+        predicates.append(func.bool_or(matches).label(f"match_{group['id']}"))
+        predicates.append(func.bool_or(and_(matches, c.freshness == "current")).label(f"current_{group['id']}"))
+    rows = (await db.execute(select(c.asset_id, *predicates).where(
+        c.asset_id.in_(asset_ids)
+    ).group_by(c.asset_id))).mappings()
+    return {
+        row["asset_id"]: [
+            {"id": group["id"], "name": group["name"], "color": group["color"],
+             "stale": not row[f"current_{group['id']}"]}
+            for group in definitions if row[f"match_{group['id']}"]
+        ] for row in rows
+    }
 
 
 async def asset_software_links(db, asset_id):

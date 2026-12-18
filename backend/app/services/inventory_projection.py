@@ -3,7 +3,7 @@
 from datetime import datetime, timedelta
 
 from app.db.models import Asset, InventorySnapshot, Software
-from app.domain.software_policy import other_software_reason
+from app.domain.software_policy import other_software_reason, windows_application_rows
 from app.services.software_aggregation import consolidate_software
 
 
@@ -47,7 +47,10 @@ def inventory_software(asset: Asset, snapshot: InventorySnapshot, reference_time
         asset.last_scan_status in {"FAILED", "AUTH_FAILED", "UNREACHABLE", "TIMEOUT", "CANCELLED"}
         or snapshot.collected_at < reference_time - timedelta(seconds=asset.scan_interval)
     )
-    software = consolidate_software(snapshot.payload.get("software", []))
+    observations = snapshot.payload.get("software", [])
+    if asset.platform == "windows":
+        observations = windows_application_rows(observations, (snapshot.payload.get("storage") or {}).get("devices", []))
+    software = consolidate_software(observations)
     return [
         {
             **item,

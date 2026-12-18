@@ -98,7 +98,15 @@ class AssetUpdate(InventoryTargetOptions):
     tags: list[Label] = Field(default_factory=list, max_length=50)
 
 
+class AssetSoftwareLabel(BaseModel):
+    id: int
+    name: str
+    color: str
+    stale: bool
+
+
 class AssetOut(AssetBase):
+    software_labels: list[AssetSoftwareLabel] = Field(default_factory=list)
     address_history: list[dict] = Field(default_factory=list)
     id: int
     ip_address: str

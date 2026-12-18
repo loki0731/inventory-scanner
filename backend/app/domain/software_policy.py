@@ -3,6 +3,42 @@
 import re
 from pathlib import PureWindowsPath
 
+from app.domain.storage import removable_evidence, removable_path
+
+WINDOWS_APPLICATION_SOURCES = ("registry", "msi", "appx", "user_app")
+WINDOWS_LEGACY_APPLICATION_SOURCES = ("filesystem", "service", "winget", "chocolatey", "scoop")
+
+
+def windows_application_rows(rows, devices=()):
+    """Apply the installed-software policy to source-level snapshot observations."""
+    accepted = []
+    for row in rows:
+        sources = row.get("sources")
+        if sources and any(source in WINDOWS_LEGACY_APPLICATION_SOURCES for source in sources):
+            # Early consolidated snapshots may contain both installer and binary
+            # evidence in one row. Recover the allowed observations individually.
+            for observation in row.get("observations") or []:
+                if observation.get("source") in WINDOWS_LEGACY_APPLICATION_SOURCES:
+                    continue
+                evidence = observation.get("evidence") or {}
+                entry = {key: value for key, value in row.items()
+                         if key not in {"sources", "field_sources", "observations", "install_path", "other_software_reason"}}
+                entry.update(observation)
+                entry["normalized_name"] = entry.get("name")
+                entry["normalized_version"] = entry.get("version")
+                entry["install_path"] = evidence.get("install_location") or (
+                    evidence.get("path") if entry.get("source") != "registry" else None
+                )
+                entry["observation_status"] = observation.get("status", row.get("observation_status"))
+                accepted.extend(windows_application_rows([entry], devices))
+            continue
+        if row.get("source") in WINDOWS_LEGACY_APPLICATION_SOURCES:
+            continue
+        if removable_evidence(row.get("evidence"), devices) or removable_path(row.get("install_path"), devices):
+            continue
+        accepted.append(row)
+    return accepted
+
 WINDOWS_COMPONENT_SOURCES = {"windows_feature", "windows_capability", "driver"}
 
 # Embedded Windows UI packages. Keep other AppX products, including Microsoft

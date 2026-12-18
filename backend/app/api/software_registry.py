@@ -18,7 +18,7 @@ from app.db.software_registry import aliases, groups
 from app.services.audit import audit, changed
 from app.services.software_registry_projection import normalize
 from app.services.software_registry_query import (
-    GroupInput, Rule, Selection, View, asset_software_links, filtered_rows, group_memberships,
+    GroupInput, Rule, Selection, View, asset_software_links, filtered_rows, group_definitions, group_memberships,
     include_original_names, ordered_view, pin_members, resolved_members, statistics,
 )
 from app.services.software_report import ReportFormat, SoftwareReport
@@ -43,13 +43,14 @@ async def inventory_page(db, selection, definition=None):
     if selection.group_id and definition is None:
         definition = (await group_row(db, selection.group_id))["definition"]
     rows = filtered_rows(selection, definition)
-    query = ordered_view(rows, selection)
+    definitions = await group_definitions(db) if selection.view == "products" and selection.sort == "groups" else None
+    query = ordered_view(rows, selection, definitions)
     records = [dict(row) for row in (await db.execute(
         query.offset(selection.offset).limit(selection.limit)
     )).mappings()]
     if selection.view == "products":
         await include_original_names(db, records, rows)
-        memberships = await group_memberships(db, records)
+        memberships = await group_memberships(db, records, definitions)
         for record in records:
             record["groups"] = memberships.get(record["id"], [])
     stats = await statistics(db, rows, history=selection.view == "changes")
@@ -149,12 +150,21 @@ async def inventory_statistics(db: AsyncSession = Depends(get_session)):
 
 @router.get("/groups")
 async def list_groups(q: str = Query("", max_length=150), offset: int = Query(0, ge=0),
-                      limit: int = Query(50, ge=1, le=250), db: AsyncSession = Depends(get_session)):
+                      limit: int = Query(50, ge=1, le=250), db: AsyncSession = Depends(get_session),
+                      sort: Literal["name", "description", "type", "updated_at"] = "name",
+                      direction: Literal["asc", "desc"] = "asc"):
     query = select(groups)
     if q.strip():
         query = query.where(groups.c.name.icontains(q.strip(), autoescape=True))
     total = await db.scalar(select(func.count()).select_from(query.subquery()))
-    records = (await db.execute(query.order_by(func.lower(groups.c.name), groups.c.id).offset(offset).limit(limit))).mappings()
+    column = {
+        "name": func.lower(groups.c.name),
+        "description": func.lower(func.nullif(groups.c.description, "")),
+        "type": groups.c.definition["type"].as_string(),
+        "updated_at": groups.c.updated_at,
+    }[sort]
+    order = (column.desc() if direction == "desc" else column.asc()).nulls_last()
+    records = (await db.execute(query.order_by(order, groups.c.id).offset(offset).limit(limit))).mappings()
     return {"items": [dict(row) for row in records], "total": total}
 
 
@@ -176,8 +186,10 @@ async def save_group(db, payload, group_id=None):
         if row is None:
             raise HTTPException(404, "Software group not found")
         updates = changed(
-            {"name": before["name"], "rules": before["definition"].get("rules", [])},
-            {"name": row["name"], "rules": row["definition"].get("rules", [])},
+            {"name": before["name"], "rules": before["definition"].get("rules", []),
+             "asset_label": before["definition"].get("asset_label", False)},
+            {"name": row["name"], "rules": row["definition"].get("rules", []),
+             "asset_label": row["definition"].get("asset_label", False)},
         ) if group_id is not None and before else {}
         await audit(db, "software_group.created" if group_id is None else "software_group.updated",
                     "software_group", row["id"], resource_name=row["name"], details={"changes": updates})
@@ -206,6 +218,7 @@ class GroupPatch(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=150)
     description: str | None = Field(default=None, max_length=4000)
     color: str | None = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
+    asset_label: bool | None = None
     type: Literal["static", "dynamic"] | None = None
     logic: Literal["AND", "OR"] | None = None
     products: list[str] | None = Field(default=None, max_length=500)
@@ -365,7 +378,8 @@ def export_cell(key, value, format):
 
 
 async def export_table(db, rows, selection, view, columns, budget, format):
-    query = ordered_view(rows, selection.model_copy(update={"view": view}))
+    definitions = await group_definitions(db) if view == "products" and selection.sort == "groups" else None
+    query = ordered_view(rows, selection.model_copy(update={"view": view}), definitions)
     result = await db.stream(query.execution_options(yield_per=500))
     data = []
     try:

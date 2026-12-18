@@ -26,7 +26,7 @@ class AuditQuery(BaseModel):
     correlation_id: Term = ""
     source_ip: Term = ""
     q: Term = ""
-    sort: Literal["occurred_at", "actor_name", "action", "resource_type", "outcome"] = "occurred_at"
+    sort: Literal["occurred_at", "actor_name", "action", "resource_type", "resource", "outcome", "id"] = "occurred_at"
     direction: Literal["asc", "desc"] = "desc"
 
 
@@ -65,7 +65,8 @@ def audit_conditions(c, query: AuditQuery):
 
 
 def audit_order(c, query: AuditQuery):
-    column = c[query.sort]
+    column = (func.coalesce(func.nullif(c.resource_name, ""), c.resource_id, c.resource_type)
+              if query.sort == "resource" else c[query.sort])
     direction = query.direction
     return ((column.asc() if direction == "asc" else column.desc()).nulls_last(),
             c.id.asc() if direction == "asc" else c.id.desc())

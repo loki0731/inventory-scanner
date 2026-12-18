@@ -27,8 +27,11 @@ from app.db.models import (
     Asset, Credential, InventoryEvent, InventorySnapshot, Scan, ScanTaskRun, ScanTaskTarget, Software,
 )
 from app.domain.inventory import CollectionStatus, RawInventory, UserAccount, UsersInventory, upgrade_users_section
-from app.domain.software_policy import is_inventory_software
-from app.domain.task_credentials import task_credential_ids
+from app.domain.software_policy import (
+    WINDOWS_APPLICATION_SOURCES, WINDOWS_LEGACY_APPLICATION_SOURCES, is_inventory_software, windows_application_rows,
+)
+from app.domain.storage import removable_evidence
+from app.domain.task_credentials import credential_platform, task_credential_ids
 from app.connections.ssh import SSHConnection
 from app.connections.winrm import WinRMConnection
 from app.connections.base import Connection
@@ -45,10 +48,7 @@ from app.collectors.windows.system import WindowsSystemCollector
 from app.collectors.windows.registry import WindowsRegistryCollector   # 1
 from app.collectors.windows.appx import WindowsAppxCollector           # 2
 from app.collectors.windows.msi import WindowsMsiCollector             # 3
-from app.collectors.windows.pkgmgr import (                            # 4
-    WinGetCollector, ChocolateyCollector, ScoopCollector,
-)
-from app.collectors.windows.filesystem import WindowsFilesystemCollector  # 5
+from app.collectors.windows.user_apps import WindowsUserAppsCollector
 from app.collectors.windows.services import WindowsServicesCollector      # 6
 from app.collectors.windows.features import WindowsFeaturesCollector      # 7
 from app.collectors.windows.updates import WindowsUpdateCollector
@@ -89,10 +89,7 @@ _WINDOWS_COLLECTORS = [
     (WindowsRegistryCollector,   False, "registry (HKLM+HKCU+HKU)"),   # 1
     (WindowsAppxCollector,       False, "appx/msix store apps"),         # 2
     (WindowsMsiCollector,        False, "windows installer api"),         # 3
-    (WinGetCollector,            False, "winget"),                        # 4
-    (ChocolateyCollector,        False, "chocolatey"),                    # 4
-    (ScoopCollector,             False, "scoop"),                         # 4
-    (WindowsFilesystemCollector, False, "filesystem (portable)"),         # 5
+    (WindowsUserAppsCollector,    False, "installed user applications"),
     (WindowsServicesCollector,   False, "services"),                      # 6
     (WindowsFeaturesCollector,   False, "features/capabilities/drivers"), # 7
     (WindowsUpdateCollector,     False, "kb updates"),
@@ -142,19 +139,68 @@ async def collect_scan(scan_id: int, asset_id: int, started: datetime) -> ScanRe
             select(ScanTaskTarget.ip_address, ScanTaskRun.configuration)
             .join(ScanTaskRun).where(ScanTaskTarget.scan_id == scan_id)
         )).one_or_none()
+        configuration = {}
+        credential_types = None
         if task is None:
             ids = task_credential_ids({"credential_id": asset.credential_id})
         else:
             address, configuration = task
-            if address != asset.ip_address or configuration["platform"] != asset.platform:
+            platform = configuration.get("platform")
+            if address != asset.ip_address or (platform and platform != asset.platform):
                 return ScanResult("FAILED", "Asset address or platform changed after the task was queued")
             ids = task_credential_ids(configuration)
-    profile = (configuration if task is not None else {}).get("profile", "full_inventory")
-    portable_paths = (configuration if task is not None else {}).get("portable_paths") or asset.portable_paths or []
+            if platform is None:
+                rows = await db.execute(select(Credential.id, Credential.type).where(Credential.id.in_(ids)))
+                credential_types = dict(rows.tuples().all())
+    profile = configuration.get("profile", "full_inventory")
+    portable_paths = configuration.get("portable_paths") or asset.portable_paths or []
+    if credential_types is not None:
+        return await collect_by_credential_platform(asset, scan_id, started, profile, portable_paths, ids, credential_types)
     if not ids:
         return ScanResult("AUTH_FAILED", "No credential assigned")
-
     return await collect_for_target(asset, scan_id, started, profile, portable_paths, ids)
+
+
+async def collect_by_credential_platform(
+    asset: Asset, scan_id: int, started: datetime, profile: str, portable_paths: list[str], ids: list[int],
+    credential_types: dict[int, str], credentials: dict[int, tuple[Credential, str]] | None = None,
+) -> ScanResult:
+    groups = {}
+    for credential_id in ids:
+        if credential_id not in credential_types:
+            continue
+        platform = credential_platform(credential_types[credential_id])
+        if asset.pending_discovery or platform == asset.platform:
+            groups.setdefault(platform, []).append(credential_id)
+
+    if not groups:
+        return ScanResult("AUTH_FAILED", "No matching credential available")
+
+    original_platform = asset.platform
+    first_result = None
+    attempts = []
+    events = []
+    try:
+        for platform, group in groups.items():
+            asset.platform = platform
+            timeout = settings.scan_timeout if len(groups) > 1 and len(group) == 1 else None
+            try:
+                async with asyncio.timeout(timeout):
+                    result = await collect_for_target(asset, scan_id, started, profile, portable_paths, group, credentials)
+            except TimeoutError:
+                result = ScanResult("TIMEOUT", "Exceeded per-credential timeout")
+            attempts.extend(result.credential_attempts)
+            events.extend(result.stage_events)
+            if first_result is None or result.status in {"SUCCESS", "PARTIAL_SUCCESS"}:
+                first_result = result
+            if result.status in {"SUCCESS", "PARTIAL_SUCCESS"}:
+                break
+    finally:
+        asset.platform = original_platform
+
+    first_result.credential_attempts = attempts
+    first_result.stage_events = events
+    return first_result
 
 
 async def collect_for_target(
@@ -446,7 +492,14 @@ async def save_inventory(db: AsyncSession, scan: Scan, asset: Asset, payload: di
     if "." in fqdn:
         asset.fqdn = fqdn[:255]
     observed = payload["software"]
-    active = await _upsert_current_inventory(db, asset.id, observed, payload.get("coverage", {}))
+    devices = (payload.get("storage") or {}).get("devices", [])
+    application_sources = payload.get("application_sources")
+    excluded_sources = WINDOWS_LEGACY_APPLICATION_SOURCES if asset.platform == "windows" else ()
+    if excluded_sources:
+        observed = windows_application_rows(observed, devices)
+    active = await _upsert_current_inventory(
+        db, asset.id, observed, payload.get("coverage", {}), devices=devices, application_sources=application_sources, excluded_sources=excluded_sources,
+    )
     # Keep the existing export usable during partial scans. It includes the
     # last observation for a source that could not be verified.
     payload["software"] = [
@@ -475,7 +528,7 @@ async def save_inventory(db: AsyncSession, scan: Scan, asset: Asset, payload: di
     asset.inventory_fingerprint = fp
     await db.flush()
     await update_registry(db, snapshot, scan.finished_at or snapshot.collected_at, consolidated,
-                          accept_partial=asset.platform == "windows")
+                          accept_partial=asset.platform == "windows", excluded_sources=excluded_sources)
     if settings.cve_monitor_import_url:
         from app.db.models import SnapshotDelivery
         db.add(SnapshotDelivery(snapshot_id=snapshot.id))
@@ -549,6 +602,7 @@ async def _collect_linux(connection: SSHConnection, raw: RawInventory, *, softwa
 # ---------------------------------------------------------------------------
 
 async def _collect_windows(connection: WinRMConnection, raw: RawInventory, *, software_only: bool = False) -> tuple[int, int]:
+    raw.application_sources = WINDOWS_APPLICATION_SOURCES
     ok = failed = 0
 
     for cls, critical, description in _WINDOWS_COLLECTORS:
@@ -650,6 +704,7 @@ _COLLECTOR_SCOPES = {
     "registry": "Accessible machine and user uninstall hives",
     "msi": "Products visible to Windows Installer under this account",
     "appx": "AppX packages visible under the reported user scope",
+    "user_app": "Start Menu shortcuts targeting applications in local user AppData folders",
     "service": "Windows services visible to this account",
     "dpkg": "Installed dpkg package database",
     "rpm": "Installed RPM package database",
@@ -727,7 +782,8 @@ def _software_key(name: str, source: str, ecosystem: str, architecture: str) -> 
     return name.casefold(), source, ecosystem, architecture
 
 
-async def _upsert_current_inventory(db, asset_id: int, items: list[dict], coverage: dict):
+async def _upsert_current_inventory(db, asset_id: int, items: list[dict], coverage: dict, *,
+                                    devices=(), application_sources=None, excluded_sources=()):
     current = (await db.scalars(
         select(Software).where(Software.asset_id == asset_id).order_by(Software.id)
     )).all()
@@ -740,6 +796,8 @@ async def _upsert_current_inventory(db, asset_id: int, items: list[dict], covera
     for item in items:
         source = item.get("source", "unknown")
         ecosystem = item.get("ecosystem", "system")
+        if source in excluded_sources or (application_sources is not None and source not in application_sources):
+            continue
         architecture = item.get("architecture", "unknown")
         key = _software_key(item["name"], source, ecosystem, architecture)
         row = by_key.get(key)
@@ -772,7 +830,13 @@ async def _upsert_current_inventory(db, asset_id: int, items: list[dict], covera
             continue
         status = coverage.get(row.source, {}).get("status")
         # Sources without complete coverage cannot confirm an absence.
-        removed = status in {CollectionStatus.SUCCESS, CollectionStatus.EMPTY}
+        observations = (row.observation or {}).get("observations") or []
+        evidence = [entry.get("evidence") for entry in observations] or [row.evidence]
+        excluded_storage = bool(devices) and all(removable_evidence(entry, devices) for entry in evidence)
+        excluded_source = row.source in excluded_sources or (
+            application_sources is not None and row.source not in application_sources
+        )
+        removed = excluded_source or excluded_storage or status in {CollectionStatus.SUCCESS, CollectionStatus.EMPTY}
         state = "REMOVED" if removed else "STALE"
         if row.observation_status != state or (row.observation or {}).get("collection_status") != status:
             row.observation_status = state

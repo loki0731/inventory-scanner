@@ -154,7 +154,7 @@ def _observation_lines(item: dict, parent: dict | None = None):
     version = item.get("raw_version") or item.get("version") or parent.get("version")
     evidence = item.get("evidence") or {}
     path = (evidence.get("install_location") or evidence.get("binary_path")
-            or (evidence.get("path") if source == "filesystem" else None) or parent.get("path"))
+            or (evidence.get("path") if source in {"filesystem", "user_app"} else None) or parent.get("path"))
     if item.get("observations"):
         identity = {"name": name, "version": version, "source": source, "path": path}
         for entry in item["observations"]:

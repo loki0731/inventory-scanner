@@ -76,6 +76,8 @@ async def test_only_full_inventory_calls_user_collectors(monkeypatch, software_o
     await scan_service._collect_windows(None, RawInventory(), software_only=software_only)
     assert ("linux.users" in called) is not software_only
     assert ("windows.users" in called) is not software_only
+    assert {"windows.registry", "windows.msi", "windows.appx", "windows.user_app"} <= set(called)
+    assert {"windows.filesystem", "windows.winget", "windows.chocolatey", "windows.scoop"}.isdisjoint(called)
 
 
 @requires_postgres
