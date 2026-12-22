@@ -4,7 +4,6 @@ import { api, downloadExport } from '../api/client';
 import { Asset, InventoryHistoryEvent, InventoryPayload } from '../types';
 import { useAccess } from '../auth/access';
 import { AssetModal } from '../components/assets/AssetModal';
-import { AssetScripts } from '../components/assets/AssetScripts';
 import { SoftwareLabels } from '../components/assets/SoftwareLabels';
 import { Changes } from '../components/inventory/Changes';
 import { InventoryTable } from '../components/inventory/InventoryTable';
@@ -12,11 +11,13 @@ import { Users } from '../components/inventory/Users';
 import { SoftwareExport } from '../components/inventory/SoftwareExport';
 import { SoftwareTable } from '../components/inventory/SoftwareTable';
 import { Loader } from '../components/common/Loader';
+import { AutomationScripts } from '../components/assets/AutomationScripts';
 import { fmt, formatSchedule, formatStatus, isCollectedScan, statusClass } from '../utils/format';
 
 const tabs = [
   ['overview', 'Overview'], ['software', 'Applications'], ['other-software', 'Other software'],
-  ['users', 'Users'], ['updates', 'Updates'], ['components', 'OS components'], ['scripts', 'Scripts'], ['changes', 'Changes'],
+  ['users', 'Users'], ['updates', 'Updates'], ['components', 'OS components'], ['changes', 'Changes'],
+  ['automation', 'Automation scripts'],
 ] as const;
 type Tab = typeof tabs[number][0];
 type HostData = { asset: Asset; payload: InventoryPayload; history: InventoryHistoryEvent[] };
@@ -135,6 +136,7 @@ export function AssetInventory() {
   const navigate = useNavigate();
   const canManage = useAccess('assets:manage');
   const canExport = useAccess('exports:read');
+  const canAutomation = useAccess('automation:read');
   const { assetId } = useParams();
   const [params] = useSearchParams();
   const project = params.get('project');
@@ -201,9 +203,10 @@ export function AssetInventory() {
     {host && <>
       <section className="panel host-tabs">
         <div className="tabs">
-          {tabs.map(([key, label]) => <button key={key} aria-pressed={tab === key} className={tab === key ? 'tab-active' : ''} onClick={() => setTab(key)}>
-            {label}{key === 'software' && <em>{applications.length}</em>}{key === 'other-software' && <em>{otherSoftware.length}</em>}
-          </button>)}
+          {tabs.filter(([key]) => key !== 'automation' || canAutomation).map(([key, label]) =>
+            <button key={key} aria-pressed={tab === key} className={tab === key ? 'tab-active' : ''} onClick={() => setTab(key)}>
+              {label}{key === 'software' && <em>{applications.length}</em>}{key === 'other-software' && <em>{otherSoftware.length}</em>}
+            </button>)}
         </div>
         {tab === 'software' && <SoftwareTable assetId={host.asset.id} key={assetId || 'applications'} software={applications} empty="No applications recorded" />}
         {tab === 'other-software' && <SoftwareTable assetId={host.asset.id} key={'other:' + assetId} software={otherSoftware} empty="No other software recorded" />}
@@ -215,11 +218,11 @@ export function AssetInventory() {
           rows={(host.payload.updates || []).map((item) => [item.kb, item.description, item.installed_on])}
           empty="No updates recorded for this inventory" />}
         {tab === 'components' && <Components payload={host.payload} />}
-        {tab === 'scripts' && <AssetScripts key={host.asset.id} assetId={host.asset.id} />}
         {tab === 'changes' && <>
           <div className="list-toolbar"><Link to={'/software?view=changes&asset=' + host.asset.id}>View software history</Link></div>
           <Changes events={host.history} />
         </>}
+        {tab === 'automation' && canAutomation && <AutomationScripts asset={host.asset} />}
       </section>
       {tab === 'overview' && <HostOverview asset={host.asset} payload={host.payload} />}
       {showExport && <SoftwareExport key={host.asset.id} assetId={host.asset.id} hostname={host.asset.hostname}

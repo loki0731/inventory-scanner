@@ -26,6 +26,35 @@ export type Asset = {
   inventory_fingerprint?: string | null;
 };
 
+
+export type AutomationScript = {
+  id: number;
+  name: string;
+  description?: string | null;
+  platform: 'linux' | 'windows';
+  interpreter: string;
+  content: string;
+  timeout: number;
+  built_in: boolean;
+  created_at: string;
+  updated_at: string;
+};
+
+export type ScriptRun = {
+  id: number;
+  script_id: number | null;
+  script_name: string;
+  script_content: string;
+  asset_id: number;
+  credential_id: number | null;
+  status: string;
+  output?: string | null;
+  error?: string | null;
+  exit_code?: number | null;
+  started_at: string;
+  finished_at?: string | null;
+};
+
 export type Credential = {
   id: number;
   name: string;

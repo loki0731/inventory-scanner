@@ -123,6 +123,37 @@ class ScanTaskTarget(Base):
     result: Mapped[dict | None] = mapped_column(JSON)
 
 
+class AutomationScript(Base):
+    __tablename__ = "automation_scripts"
+    __table_args__ = (UniqueConstraint("name", "platform", name="uq_automation_scripts_name_platform"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(160), index=True)
+    description: Mapped[str | None] = mapped_column(Text)
+    platform: Mapped[str] = mapped_column(String(32), index=True)
+    interpreter: Mapped[str] = mapped_column(String(16), default="shell", server_default="shell")
+    content: Mapped[str] = mapped_column(Text)
+    timeout: Mapped[int] = mapped_column(Integer, default=60, server_default=text("60"))
+    built_in: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class ScriptRun(Base):
+    __tablename__ = "script_runs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    script_id: Mapped[int | None] = mapped_column(ForeignKey("automation_scripts.id", ondelete="SET NULL"), index=True)
+    script_name: Mapped[str] = mapped_column(String(160))
+    script_content: Mapped[str] = mapped_column(Text)
+    asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id", ondelete="CASCADE"), index=True)
+    credential_id: Mapped[int | None] = mapped_column(ForeignKey("credentials.id", ondelete="SET NULL"))
+    status: Mapped[str] = mapped_column(String(32), default="RUNNING", server_default="RUNNING", index=True)
+    output: Mapped[str | None] = mapped_column(Text)
+    error: Mapped[str | None] = mapped_column(Text)
+    exit_code: Mapped[int | None] = mapped_column(Integer)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class Software(Base):
     __tablename__ = "software"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -277,28 +308,3 @@ class DatabaseProductCatalog(Base):
     product_name: Mapped[str] = mapped_column(String(255), primary_key=True)
     publisher: Mapped[str] = mapped_column(String(255))
     description: Mapped[str] = mapped_column(Text)
-
-
-class AssetScript(Base):
-    __tablename__ = "asset_scripts"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id", ondelete="CASCADE"), index=True)
-    name: Mapped[str] = mapped_column(String(160))
-    language: Mapped[str] = mapped_column(String(32))
-    script_text: Mapped[str] = mapped_column(Text)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-
-
-class AssetScriptResult(Base):
-    __tablename__ = "asset_script_results"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    script_id: Mapped[int] = mapped_column(ForeignKey("asset_scripts.id", ondelete="CASCADE"), index=True)
-    source: Mapped[str] = mapped_column(String(160))
-    status: Mapped[str] = mapped_column(String(32))
-    exit_code: Mapped[int | None] = mapped_column(Integer)
-    stdout: Mapped[str] = mapped_column(Text)
-    stderr: Mapped[str] = mapped_column(Text)
-    executed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

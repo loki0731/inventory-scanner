@@ -65,16 +65,22 @@ async def scheduled_task_pass():
         if slot is None or (task.last_scheduled_at and task.last_scheduled_at >= slot):
             continue
         try:
+            # Run the nmap -sn discovery sweep before taking the catalogue
+            # lock: it can take up to 45s and must not block other
+            # catalogue operations while it runs.
+            selection = await select_task_targets(task.configuration["targets"])
             async with SessionLocal.begin() as db:
                 await lock_catalogue(db)
                 current = await db.get(ScanTask, task.id, with_for_update=True)
                 if not current or current.configuration.get("schedule") != schedule:
                     continue
+                if current.configuration.get("targets") != task.configuration.get("targets"):
+                    continue  # targets changed during discovery; picked up on the next pass
                 if current.last_scheduled_at and current.last_scheduled_at >= slot:
                     continue
                 if not await task_has_active_run(db, current.id):
                     with bind_context(actor_type="scheduler", correlation_id=operation_id()):
-                        await start_run(db, current, select_task_targets(current.configuration["targets"]))
+                        await start_run(db, current, selection)
                     current.last_scheduled_at = slot
         except HTTPException:
             event(log, logging.WARNING, "SCHEDULER_TASK_SKIPPED", "Scheduled task could not start", task_id=task.id)

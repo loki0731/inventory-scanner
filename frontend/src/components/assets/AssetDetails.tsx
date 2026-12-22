@@ -5,21 +5,21 @@ import { api } from '../../api/client';
 import { Asset, InventoryHistoryEvent, InventoryPayload } from '../../types';
 import { fmt, formatSchedule, formatStatus, isCollectedScan, statusClass } from '../../utils/format';
 import { Modal } from '../common/Modal';
-import { AssetScripts } from './AssetScripts';
 import { Changes } from '../inventory/Changes';
 import { Loader } from '../common/Loader';
 import { SoftwareExport } from '../inventory/SoftwareExport';
 import { SoftwareTable } from '../inventory/SoftwareTable';
+import { AutomationScripts } from './AutomationScripts';
 
 export function AssetDetails({ id, onClose }: { id: number; onClose: () => void }) {
   const canExport = useAccess('exports:read');
   const canInventory = useAccess('inventory:read');
+  const canAutomation = useAccess('automation:read');
   const [asset, setAsset] = useState<Asset>();
   const [inventory, setInventory] = useState<{ id: number; software: InventoryPayload['software']; history: InventoryHistoryEvent[] }>();
   const [assetError, setAssetError] = useState('');
   const [inventoryError, setInventoryError] = useState('');
   const [showOther, setShowOther] = useState(false);
-  const [scriptsTab, setScriptsTab] = useState(false);
   const [showExport, setShowExport] = useState(false);
 
   useEffect(() => {
@@ -27,7 +27,6 @@ export function AssetDetails({ id, onClose }: { id: number; onClose: () => void 
     setAssetError('');
     setInventoryError('');
     setShowOther(false);
-    setScriptsTab(false);
     setShowExport(false);
     api<Asset>(`/assets/${id}`).then((data) => {
       if (current) setAsset(data);
@@ -61,11 +60,6 @@ export function AssetDetails({ id, onClose }: { id: number; onClose: () => void 
 
   return (
     <Modal title={a.hostname} onClose={onClose} wide>
-      {canInventory && <div className="tabs" aria-label="Asset details">
-        <button type="button" aria-pressed={!scriptsTab} className={!scriptsTab ? 'tab-active' : ''} onClick={() => setScriptsTab(false)}>Overview</button>
-        <button type="button" aria-pressed={scriptsTab} className={scriptsTab ? 'tab-active' : ''} onClick={() => setScriptsTab(true)}>Scripts</button>
-      </div>}
-      {scriptsTab && canInventory ? <AssetScripts key={id} assetId={id} /> : <>
       <div className="detail-grid">
         <div>
           <span className="eyebrow">Endpoint</span>
@@ -111,7 +105,7 @@ export function AssetDetails({ id, onClose }: { id: number; onClose: () => void 
         <Link to={'/software?view=changes&asset=' + id}>View software history</Link>
         <Changes events={details.history} empty="No inventory changes recorded" />
       </div>}
-      </>}
+      {canAutomation && <AutomationScripts asset={a} />}
     </Modal>
   );
 }

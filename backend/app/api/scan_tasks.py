@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.api.assets import queue_bulk_targets, validate_credentials
-from app.services.target_discovery import TargetSelection, parse_targets
+from app.services.target_discovery import TargetDiscoveryError, TargetSelection, discover_targets, parse_targets
 from app.core.auth import Principal, require_permission
 from app.db.database import get_session
 from app.db.models import Asset, Credential, Scan, ScanTask, ScanTaskRun, ScanTaskTarget, utcnow
@@ -74,9 +74,16 @@ def validated_targets(text: str) -> list[str]:
         raise HTTPException(422, str(exc)) from exc
 
 
-def select_task_targets(text: str) -> TargetSelection:
-    targets = validated_targets(text)
-    return TargetSelection(targets, targets, [])
+async def select_task_targets(text: str) -> TargetSelection:
+    # Explicit IPs are always queued; CIDR ranges are first narrowed down to
+    # responsive hosts with an unauthenticated `nmap -sn` sweep, so a task
+    # against a big subnet doesn't waste credentialed attempts on dead hosts.
+    try:
+        return await discover_targets(text)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except TargetDiscoveryError as exc:
+        raise HTTPException(502, str(exc)) from exc
 
 
 async def task_or_404(db: AsyncSession, task_id: int, *, lock: bool = False) -> ScanTask:
@@ -289,7 +296,7 @@ async def create_task(data: TaskConfiguration, db: Annotated[AsyncSession, Depen
         raise HTTPException(400, "Choose a credential before running the task")
     await validate_credentials(db, ids, data.platform)
     await db.rollback()
-    selection = select_task_targets(data.targets)
+    selection = await select_task_targets(data.targets)
     await lock_catalogue(db)
     task = ScanTask(name=data.name, configuration=configuration)
     db.add(task)
@@ -343,7 +350,7 @@ async def rerun_task(task_id: int, db: Annotated[AsyncSession, Depends(get_sessi
     if await task_has_active_run(db, task.id):
         raise HTTPException(409, "This task already has an active run")
     await db.rollback()
-    selection = select_task_targets(configuration["targets"])
+    selection = await select_task_targets(configuration["targets"])
 
     await lock_catalogue(db)
     task = await task_or_404(db, task_id, lock=True)

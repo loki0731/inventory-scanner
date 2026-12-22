@@ -118,6 +118,60 @@ class AssetOut(AssetBase):
     model_config = ConfigDict(from_attributes=True)
 
 
+class AutomationScriptCreate(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
+    description: str | None = Field(None, max_length=1000)
+    platform: Platform
+    interpreter: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16)] = "shell"
+    content: str = Field(min_length=1, max_length=65536)
+    timeout: int = Field(60, ge=5, le=900)
+
+
+class AutomationScriptUpdate(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)] | None = None
+    description: str | None = Field(None, max_length=1000)
+    interpreter: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16)] | None = None
+    content: str | None = Field(None, min_length=1, max_length=65536)
+    timeout: int | None = Field(None, ge=5, le=900)
+
+
+class AutomationScriptOut(BaseModel):
+    id: int
+    name: str
+    description: str | None
+    platform: str
+    interpreter: str
+    content: str
+    timeout: int
+    built_in: bool
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ScriptRunCreate(BaseModel):
+    script_id: int = Field(gt=0)
+    credential_id: int | None = Field(None, gt=0)
+
+
+class ScriptRunOut(BaseModel):
+    id: int
+    script_id: int | None
+    script_name: str
+    script_content: str
+    asset_id: int
+    credential_id: int | None
+    status: str
+    output: str | None
+    error: str | None
+    exit_code: int | None
+    started_at: datetime
+    finished_at: datetime | None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 class CredentialCreate(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     type: CredentialType
