@@ -10,7 +10,9 @@ export type Asset = {
   hostname: string;
   fqdn?: string | null;
   ip_address: string;
-  platform: 'linux' | 'windows';
+  platform: 'linux' | 'windows' | 'imported';
+  device_profile?: Record<string, string> | null;
+  inventory_updated_at?: string | null;
   credential_id?: number | null;
   enabled: boolean;
   schedule: WeeklySchedule | null;
@@ -136,7 +138,14 @@ export type InventoryHistoryEvent = {
   occurred_at: string;
 };
 
+export type DeviceDocument = {
+  capabilities: Record<string, string>;
+  sections: Record<string, Record<string, string>[]>;
+  history: (Record<string, string> & { at: string })[];
+};
+
 export type InventoryPayload = {
+  device?: DeviceDocument;
   asset?: {
     hostname?: string;
     fqdn?: string;

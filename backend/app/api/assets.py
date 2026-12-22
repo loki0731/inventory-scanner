@@ -1,7 +1,7 @@
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import Text, cast, func, or_, select
+from sqlalchemy import Text, case, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.dialects.postgresql import insert
 
@@ -21,6 +21,7 @@ from app.schemas import (
     ProjectCreate,
     ScanCreateOut,
 )
+from app.normalization.device import PROFILE_FIELDS
 from app.services.audit import audit, changed
 from app.services.catalogue_lock import lock_catalogue
 from app.services.software_registry_query import asset_group_labels
@@ -41,6 +42,7 @@ async def list_assets(
     db: AsyncSession = Depends(get_session),
     project: Annotated[str | None, Query(max_length=100)] = None,
     scheduled: bool = False,
+    device_type: Annotated[str | None, Query(max_length=32)] = None,
     sort: Literal["hostname", "labels", "platform", "last_scan_at"] | None = None,
     direction: Literal["asc", "desc"] = "asc",
 ):
@@ -50,6 +52,8 @@ async def list_assets(
     elif project is not None:
         label = func.json_array_elements_text(Asset.projects).column_valued(joins_implicitly=True)
         query = query.where(select(1).where(label == project).exists())
+    if device_type:
+        query = query.where(Asset.device_profile["device_type"].astext == device_type)
     if scheduled:
         query = query.where(func.json_typeof(Asset.schedule) == "object")
     if search := q.strip():
@@ -61,7 +65,8 @@ async def list_assets(
         ]
         query = query.where(or_(
             *(column.ilike(pattern, escape="/") for column in
-              (Asset.hostname, Asset.fqdn, Asset.ip_address, Asset.platform, Asset.description)),
+              (Asset.hostname, Asset.fqdn, Asset.ip_address, Asset.platform, Asset.description,
+               *(Asset.device_profile[key].astext for key in PROFILE_FIELDS))),
             *(select(1).where(label.ilike(pattern, escape="/")).exists() for label in labels),
         ))
     total = await db.scalar(select(func.count()).select_from(query.subquery()))
@@ -69,8 +74,8 @@ async def list_assets(
         column = {
             "hostname": func.lower(Asset.hostname),
             "labels": func.lower(func.concat(cast(Asset.projects, Text), ' ', cast(Asset.tags, Text))),
-            "platform": Asset.platform,
-            "last_scan_at": Asset.last_scan_at,
+            "platform": func.coalesce(Asset.device_profile["platform"].astext, Asset.platform),
+            "last_scan_at": case((Asset.platform == "imported", Asset.inventory_updated_at), else_=Asset.last_scan_at),
         }[sort]
         query = query.order_by((column.desc() if direction == "desc" else column.asc()).nulls_last())
     result = await db.execute(query.order_by(Asset.id).limit(limit).offset(offset))
@@ -361,6 +366,8 @@ async def update_asset(
         )
 
     values = data.model_dump(exclude_unset=True)
+    if obj.device_profile and values.keys() - {"projects", "tags", "description"}:
+        raise HTTPException(409, "Device profiles are managed by Inventory")
     new_address = str(values.get("ip_address") or obj.ip_address)
     new_segment = values.get("segment", obj.segment)
     if (new_address, new_segment) != (obj.ip_address, obj.segment):
@@ -476,6 +483,8 @@ async def set_enabled(
         )
 
     before = obj.enabled
+    if obj.platform == "imported":
+        raise HTTPException(409, "Imported devices cannot be scheduled")
     obj.enabled = True
     await audit(db, "asset.enabled", "asset", asset_id, details={"changes": changed({"enabled": before}, {"enabled": True})})
 

@@ -39,6 +39,13 @@ For a new installation, use Docker with Compose and Python 3. The scanner needs 
 
 When a run shows **Partial success**, check which sources completed before interpreting missing software. Kage retains previously collected information when a source becomes unavailable.
 
+## Equipment profiles
+
+Kage saves an equipment profile only when a full Inventory result contains
+structured device data. Host Discovery and manual asset forms cannot create
+profiles. The standard Windows and Linux collectors do not yet provide this
+section. Assets retains the latest profile and shows up to 50 distinct versions.
+
 ## Software inventory
 
 Open **Software Inventory → All installations** to find a product across hosts. Search by name or version, then use **Filters** and **Columns** to narrow the table. **First inventory** tells you when Kage first recorded the installation on that asset. **Last successful inventory** tells you how recently the information was verified.

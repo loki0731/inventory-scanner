@@ -9,7 +9,7 @@ type FormState = {
   hostname: string;
   fqdn: string;
   ip_address: string;
-  platform: 'linux' | 'windows';
+  platform: Asset['platform'];
   credential_id: string;
   projects: string[];
   tags: string;
@@ -57,7 +57,9 @@ export function AssetModal({ asset, initialProject, onClose, onSaved }: { asset:
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     try {
-      const payload = {
+      const payload = asset?.device_profile ? {
+        projects: form.projects, tags: parseLabels(form.tags), description: form.description,
+      } : {
         ...form,
         hostname: form.hostname.trim() || form.ip_address.trim(),
         fqdn: form.fqdn.trim() || null,
@@ -75,6 +77,7 @@ export function AssetModal({ asset, initialProject, onClose, onSaved }: { asset:
   return (
     <Modal title={asset ? 'Edit asset' : 'Add asset'} onClose={onClose}>
       <form onSubmit={submit} className="form-grid">
+        {!asset?.device_profile && <>
         <Field label="Hostname">
           <input placeholder="Detected during scan" value={form.hostname} onChange={(e) => setForm({ ...form, hostname: e.target.value })} />
         </Field>
@@ -99,6 +102,7 @@ export function AssetModal({ asset, initialProject, onClose, onSaved }: { asset:
             {creds.filter((item) => form.platform === 'windows' ? item.type === 'winrm_password' : item.type.startsWith('ssh_')).map((c) => <option key={c.id} value={c.id}>{c.name} · {c.type}</option>)}
           </select>
         </Field>
+        </>}
         <Field label="Project membership" full>
           <div className="asset-labels membership-list">
             {form.projects.map((name) => <button key={name} type="button" className="project-chip"

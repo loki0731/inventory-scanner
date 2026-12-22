@@ -8,7 +8,7 @@ from sqlalchemy import (BigInteger, Boolean, Date, DateTime, Numeric, Text, and_
 from sqlalchemy.dialects.postgresql import ARRAY, INET, JSONB, array
 
 from app.services.audit_query import AuditQuery, actor_type, audit_columns, audit_conditions, audit_order, event_code
-from app.db.models import Asset, InventorySnapshot, Scan
+from app.db.models import Asset, DeviceObservationRow, InventorySnapshot, Scan
 from app.db.software_registry import groups
 from app.services.report_fields import FIELDS, OPERATORS, Condition, FilterGroup, SoftwareRelation, filter_domains
 from app.services.software_registry_projection import normalize
@@ -48,22 +48,29 @@ def snapshot_assets():
     user_inventory = case((func.jsonb_typeof(users) == "object", users), else_=legacy_users)
     cpu = func.jsonb_extract_path_text(system, "cpu")
     threads = func.substring(cpu, r"\(([0-9]{1,6}) logical cores\)$")
-    interfaces = json_array(func.jsonb_extract_path(payload, "network", "interfaces"))
+    d = DeviceObservationRow.__table__
+    imported = select(d.c.document, d.c.recorded_at).where(
+        d.c.asset_id == a.c.id
+    ).order_by(d.c.id.desc()).limit(1).lateral()
+    interfaces = json_array(func.coalesce(
+        func.jsonb_extract_path(imported.c.document, "sections", "interfaces"),
+        func.jsonb_extract_path(payload, "network", "interfaces"),
+    ))
     mac_entry = json_items(interfaces)
     mac = func.jsonb_extract_path_text(mac_entry, "mac")
-    macs = select(func.to_jsonb(func.array_agg(distinct(mac)).filter(mac.is_not(None)))).correlate(latest).scalar_subquery()
+    macs = select(func.to_jsonb(func.array_agg(distinct(mac)).filter(mac.is_not(None)))).correlate(latest, imported).scalar_subquery()
     interface = func.jsonb_array_elements(interfaces).table_valued("value").render_derived()
     address = func.jsonb_array_elements_text(json_array(
         func.jsonb_extract_path(interface.c.value, "addresses")
     )).table_valued("value").render_derived().lateral()
     addresses = select(func.to_jsonb(func.array_agg(distinct(address.c.value)))).select_from(
         interface.join(address, true())
-    ).correlate(latest).scalar_subquery()
+    ).correlate(latest, imported).scalar_subquery()
     source = func.jsonb_each(case((func.jsonb_typeof(func.jsonb_extract_path(payload, "coverage")) == "object", func.jsonb_extract_path(payload, "coverage")),
                                   else_=cast(literal("{}"), JSONB))).table_valued("key", "value", joins_implicitly=True)
     sources = select(func.to_jsonb(func.array_agg(source.c.key).filter(
         func.jsonb_extract_path_text(source.c.value, "status").in_(["SUCCESS", "EMPTY", "PARTIAL"])
-    ))).correlate(latest).scalar_subquery()
+    ))).correlate(latest, imported).scalar_subquery()
     first_seen = select(func.min(s.c.collected_at)).where(s.c.asset_id == a.c.id).correlate(a).scalar_subquery()
     successful = select(func.max(scans.c.finished_at)).where(
         scans.c.asset_id == a.c.id, scans.c.status == "SUCCESS",
@@ -73,22 +80,27 @@ def snapshot_assets():
     complete = and_(a.c.last_scan_status == "SUCCESS", func.jsonb_extract_path_text(payload, "complete") == "true",
                     latest.c.collected_at >= func.now() - func.make_interval(0, 0, 0, 0, 0, 0, a.c.scan_interval))
     return select(
-        a.c.id.label("asset_id"), a.c.ip_address.label("ip"), a.c.hostname, a.c.fqdn, a.c.segment, a.c.platform,
+        a.c.id.label("asset_id"), a.c.ip_address.label("ip"), a.c.hostname, a.c.fqdn, a.c.segment,
+        func.coalesce(a.c.device_profile["platform"].astext, a.c.platform).label("platform"),
+        a.c.device_profile["device_type"].astext.label("device_type"),
+        a.c.device_profile["vendor"].astext.label("device_vendor"),
+        a.c.device_profile["model"].astext.label("device_model"),
+        a.c.device_profile["firmware"].astext.label("firmware"),
         a.c.enabled, a.c.last_scan_status.label("inventory_status"), a.c.description,
         cast(a.c.projects, JSONB).label("project"), cast(a.c.tags, JSONB).label("tags"),
         func.jsonb_extract_path_text(os, "name").label("os_name"), func.jsonb_extract_path_text(os, "version").label("os_version"),
         func.jsonb_extract_path_text(os, "build").label("os_build"), func.jsonb_extract_path_text(os, "architecture").label("os_architecture"),
-        func.jsonb_extract_path_text(os, "domain").label("domain"), func.jsonb_extract_path_text(payload, "asset", "serial_number").label("serial"),
+        func.jsonb_extract_path_text(os, "domain").label("domain"), func.coalesce(a.c.device_profile["serial_number"].astext, func.jsonb_extract_path_text(payload, "asset", "serial_number")).label("serial"),
         cpu.label("cpu"), cast(threads, BigInteger).label("cpu_threads"), func.jsonb_extract_path_text(system, "ram_bytes").cast(BigInteger).label("ram_bytes"),
         func.jsonb_extract_path_text(system, "uptime_seconds").cast(BigInteger).label("uptime_seconds"),
-        (select(func.min(mac)).correlate(latest).scalar_subquery()).label("mac"),
+        (select(func.min(mac)).correlate(latest, imported).scalar_subquery()).label("mac"),
         macs.label("macs"), addresses.label("addresses"), interfaces.label("interfaces"),
         user_inventory.label("user_inventory"),
         sources.label("inventory_sources"), func.jsonb_extract_path(payload, "coverage").label("raw_coverage"),
-        first_seen.label("asset_first_seen"), latest.c.collected_at.label("asset_last_seen"),
-        last_inventory.label("last_success"),
+        first_seen.label("asset_first_seen"), func.coalesce(imported.c.recorded_at, latest.c.collected_at).label("asset_last_seen"),
+        func.coalesce(imported.c.recorded_at, last_inventory).label("last_success"),
         complete.label("complete_current"),
-    ).select_from(a.outerjoin(latest, true())).where(a.c.pending_discovery.is_(False)).subquery("report_assets")
+    ).select_from(a.outerjoin(latest, true()).outerjoin(imported, a.c.device_profile.is_not(None))).where(a.c.pending_discovery.is_(False)).subquery("report_assets")
 
 
 def comparable(kind, value):
@@ -164,9 +176,11 @@ def scope_predicate(c, scope):
         project = true() if scope.project is None else (
             c.project.contains([scope.project]) if scope.project else func.jsonb_array_length(c.project) == 0
         )
+        if scope.device_type:
+            project = and_(project, c.device_type == scope.device_type)
         if not scope.query:
             return project
-        matches = [text_match(c[key], "contains", scope.query) for key in ("hostname", "fqdn", "ip", "platform", "description")]
+        matches = [text_match(c[key], "contains", scope.query) for key in ("hostname", "fqdn", "ip", "platform", "description", "device_type", "device_vendor", "device_model", "firmware", "serial")]
         matches.extend(predicate(c[key], FIELDS[field], "contains", scope.query)
                        for key, field in (("project", "asset.project"), ("tags", "asset.tags")))
         return and_(project, or_(*matches))

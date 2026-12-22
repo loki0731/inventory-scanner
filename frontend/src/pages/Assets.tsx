@@ -26,6 +26,7 @@ export function Assets({ projectName }: { projectName?: string }) {
   const [total, setTotal] = useState(0);
   const [projects, setProjects] = useState<Projects>({ items: [], unassigned: 0 });
   const [project, setProject] = useState<string | null>(projectName ?? null);
+  const [deviceType, setDeviceType] = useState('');
   const [search, setSearch] = useState('');
   const [offset, setOffset] = useState(0);
   const { sort, heading } = useTableSort<'hostname' | 'labels' | 'platform' | 'last_scan_at'>(() => setOffset(0));
@@ -50,6 +51,7 @@ export function Assets({ projectName }: { projectName?: string }) {
     let current = true;
     setLoading(true);
     const params = new URLSearchParams({ q: search.trim(), limit: String(limit), offset: String(offset), ...sortParams(sort) });
+    if (deviceType) params.set('device_type', deviceType);
     if (project !== null) params.set('project', project);
     const timer = setTimeout(() => {
       api<{ items: Asset[]; total: number }>(`/assets?${params}`)
@@ -66,7 +68,7 @@ export function Assets({ projectName }: { projectName?: string }) {
         .finally(() => { if (current) setLoading(false); });
     }, search ? 180 : 0);
     return () => { current = false; clearTimeout(timer); };
-  }, [reload, search, project, offset, limit, sort]);
+  }, [reload, search, project, offset, limit, sort, deviceType]);
 
   const chooseProject = (name: string | null) => { setProject(name); setOffset(0); selection.clear(); };
   async function remove(asset: Asset) {
@@ -82,6 +84,7 @@ export function Assets({ projectName }: { projectName?: string }) {
   }
 
   const reportScope = new URLSearchParams({ source: 'assets', scope: 'current_selection', q: search.trim() });
+  if (deviceType) reportScope.set('device_type', deviceType);
   if (project !== null) reportScope.set('project', project);
   selection.selected.forEach(({ id }) => reportScope.append('asset', String(id)));
 
@@ -121,7 +124,13 @@ export function Assets({ projectName }: { projectName?: string }) {
         <section className="panel list-panel" aria-label="Asset list">
           <div className="list-toolbar">
             <h3>{projectName !== undefined ? 'Hosts' : project === null ? 'All assets' : project || 'Unassigned'}</h3>
-            <input type="search" aria-label="Search assets" placeholder="Search hostname, IP, project or tag" value={search}
+            <select aria-label="Device type" value={deviceType}
+              onChange={e => { setDeviceType(e.target.value); setOffset(0); selection.clear(); }}>
+              <option value="">All device types</option>
+              {['switch', 'router', 'firewall', 'access_point', 'controller', 'storage', 'ups', 'pdu', 'other']
+                .map(type => <option value={type} key={type}>{type.replace('_', ' ')}</option>)}
+            </select>
+            <input type="search" aria-label="Search assets" placeholder="Search assets, vendor, model, serial or firmware" value={search}
               onChange={(e) => { setSearch(e.target.value); setOffset(0); selection.clear(); }} />
           </div>
           {canManage && <BulkDelete selection={selection} resource="assets" path={(id) => `/assets/${id}`}

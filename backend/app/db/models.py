@@ -1,6 +1,7 @@
 from __future__ import annotations
 from datetime import datetime, timezone
 from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 def utcnow(): return datetime.now(timezone.utc)
@@ -56,7 +57,18 @@ class Asset(Base):
     last_scan_status: Mapped[str | None] = mapped_column(String(32))
     inventory_fingerprint: Mapped[str | None] = mapped_column(String(64), index=True)
     inventory_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    device_profile: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     credential = relationship("Credential")
+
+
+class DeviceObservationRow(Base):
+    __tablename__ = "device_observations"
+    __table_args__ = (Index("ix_device_observation_latest", "asset_id", "id"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id", ondelete="CASCADE"))
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    document: Mapped[dict] = mapped_column(JSONB)
+
 
 ACTIVE_SCAN_PREDICATE = text("status IN ('QUEUED', 'RUNNING')")
 QUEUED_SCAN_PREDICATE = text("status = 'QUEUED'")

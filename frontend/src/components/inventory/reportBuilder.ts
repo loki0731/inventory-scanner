@@ -14,7 +14,7 @@ export type ReportFields = {
   sources: Record<string, { label: string; filters: string[];
     layouts: Record<string, { columns: string[]; default_columns: string[] }> }>;
 };
-export type Scope = { type: string; asset_ids?: number[]; values?: string[]; query?: string; project?: string };
+export type Scope = { type: string; device_type?: string; asset_ids?: number[]; values?: string[]; query?: string; project?: string };
 export type Sort = { field: string; direction: 'asc' | 'desc' };
 export type DocumentOptions = {
   page_size: string; orientation: string; font_size: number; auto_width: boolean; wrap: boolean;

@@ -119,8 +119,8 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
   const scopeLookup = scopeLookups[scopeType];
   const currentScope = params.get('scope') === 'current_selection' || loadedScope?.type === 'current_selection';
   const selectedCount = loadedScope?.type === 'current_selection' ? loadedScope.asset_ids?.length || 0 : params.getAll('asset').length;
-  const selectionLabels = loadedScope?.type === 'current_selection' ? [loadedScope.project, loadedScope.query]
-    : [params.get('project'), params.get('q')];
+  const selectionLabels = loadedScope?.type === 'current_selection' ? [loadedScope.project, loadedScope.query, loadedScope.device_type]
+    : [params.get('project'), params.get('q'), params.get('device_type')];
 
   function changeLayout(nextSource: string, nextLayout: string) {
     const next = metadata.sources[nextSource].layouts[nextLayout];
@@ -145,6 +145,7 @@ function ReportEditor({ metadata }: { metadata: ReportFields }) {
     else if (scopeType === 'current_selection') {
       scope.asset_ids = params.getAll('asset').map(Number).filter((id) => Number.isSafeInteger(id) && id > 0);
       if (params.has('project')) scope.project = params.get('project') ?? '';
+      if (params.has('device_type')) scope.device_type = params.get('device_type') ?? undefined;
       if (params.has('q')) scope.query = params.get('q') ?? '';
     }
     const quickSoftware: Condition[] = [];

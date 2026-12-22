@@ -69,7 +69,7 @@ async def create_scan(asset_id: int) -> int:
     async with SessionLocal.begin() as db:
         await lock_catalogue(db)
         asset = await db.scalar(
-            select(Asset.id).where(Asset.id == asset_id)
+            select(Asset.id).where(Asset.id == asset_id, Asset.platform != "imported")
             .with_for_update(read=True, key_share=True)
         )
         if asset is None:

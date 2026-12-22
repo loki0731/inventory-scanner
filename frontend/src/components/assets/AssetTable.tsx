@@ -42,10 +42,10 @@ export function AssetTable({ rows, heading, selection, onEdit, onDelete, onInven
                     {!asset.projects.length && !asset.tags.length && <span className="muted">—</span>}
                   </div>
                 </td>
-                <td>{asset.platform === 'windows' ? 'Windows' : 'Linux'}</td>
+                <td>{asset.device_profile?.platform ?? (asset.platform === 'windows' ? 'Windows' : 'Linux')}{asset.device_profile && <small className="cell-meta">{asset.device_profile.device_type} · {asset.device_profile.vendor} {asset.device_profile.model}</small>}</td>
                 <td>
                   {isCollectedScan(asset.last_scan_status) && <span className={statusClass(asset.last_scan_status ?? undefined)}>{formatStatus(asset.last_scan_status)}</span>}
-                  <small className="cell-meta">{fmt(asset.last_scan_at)}</small>
+                  <small className="cell-meta">{fmt(asset.device_profile ? asset.inventory_updated_at : asset.last_scan_at)}</small>
                 </td>
                 <td>
                   <div className="compact-actions">

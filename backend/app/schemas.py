@@ -1,9 +1,9 @@
 from datetime import datetime
 from enum import Enum
-from typing import Annotated, Generic, TypeVar
+from typing import Annotated, Generic, Literal, TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, IPvAnyAddress, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, IPvAnyAddress, StringConstraints, field_validator, model_validator
 
 
 class Platform(str, Enum):
@@ -80,11 +80,20 @@ class AssetBase(InventoryTargetOptions):
     tags: list[Label] = Field(default_factory=list, max_length=50)
 
 
-class AssetCreate(AssetBase):
+class InventoryManagedFields(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def reject_device_fields(cls, values):
+        if isinstance(values, dict) and {"device", "device_profile", "device_type"} & values.keys():
+            raise ValueError("Only Inventory can set device profiles")
+        return values
+
+
+class AssetCreate(InventoryManagedFields, AssetBase):
     pass
 
 
-class AssetUpdate(InventoryTargetOptions):
+class AssetUpdate(InventoryManagedFields, InventoryTargetOptions):
     hostname: str | None = Field(None, min_length=1, max_length=255)
     fqdn: str | None = Field(None, max_length=255)
     ip_address: IPvAnyAddress | None = None
@@ -106,6 +115,9 @@ class AssetSoftwareLabel(BaseModel):
 
 
 class AssetOut(AssetBase):
+    platform: Platform | Literal["imported"]
+    device_profile: dict[str, str] | None = None
+    inventory_updated_at: datetime | None = None
     software_labels: list[AssetSoftwareLabel] = Field(default_factory=list)
     address_history: list[dict] = Field(default_factory=list)
     id: int

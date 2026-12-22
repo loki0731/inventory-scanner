@@ -108,6 +108,10 @@ register("asset", "asset", ASSET_LAYOUTS, [
     ("macs", "All MAC addresses", "list", "macs"), ("os", "Operating system", "text", "os_name"),
     ("os_version", "OS version", "version", "os_version"), ("os_build", "OS build", "version", "os_build"),
     ("os_architecture", "OS architecture", "text", "os_architecture"), ("domain", "Domain", "text", "domain"),
+    ("device_type", "Device type", "text", "device_type"),
+    ("vendor", "Device vendor", "text", "device_vendor"),
+    ("model", "Device model", "text", "device_model"),
+    ("firmware", "Firmware", "text", "firmware"),
     ("platform", "Platform", "text", "platform"), ("serial", "Serial number", "text", "serial"),
     ("project", "Project", "list", "project"), ("group", "Asset group / tag", "list", "tags"),
     ("tags", "Tags", "list", "tags"), ("description", "Asset description", "text", "description"),
@@ -243,6 +247,7 @@ class Scope(Config):
     asset_ids: list[Annotated[int, Field(gt=0)]] = Field(default_factory=list, max_length=10000)
     values: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(default_factory=list, max_length=100)
     query: str = Field(default="", max_length=300)
+    device_type: str | None = Field(default=None, max_length=32)
     project: str | None = Field(default=None, max_length=100)
 
     @model_validator(mode="after")

@@ -207,6 +207,8 @@ def normalize(
     # Финальная страховка: чистит NUL во ВСЕХ строках payload,
     # включая asset/os, updates, services, features, capabilities, drivers,
     # а также ключи вложенных dict (evidence).
+    if raw.device is not None:
+        payload["device"] = raw.device.model_dump(mode="json", exclude_none=True)
     return _clean_obj(payload)
 
 
@@ -222,6 +224,8 @@ def fingerprint(payload: dict) -> str:
         ],
         "updates": payload.get("updates"),
     }
+    if "device" in payload:
+        stable["device"] = payload["device"]
     if "storage" in payload:
         stable["storage"] = payload["storage"]
     if users := payload.get("users"):

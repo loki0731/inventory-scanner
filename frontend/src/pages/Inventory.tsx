@@ -1,3 +1,4 @@
+import { DeviceCard } from '../components/assets/DeviceInventory';
 import { ReactNode, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api, downloadExport } from '../api/client';
@@ -191,16 +192,17 @@ export function AssetInventory() {
         {host && <p>{host.asset.ip_address}{host.payload.asset?.os?.name ? ` · ${host.payload.asset.os.name}` : ''}</p>}
       </div>
       {host && <div className="actions">
-        {canManage && <button onClick={() => setModal(true)}>Edit target</button>}
+        {canManage && !host.asset.device_profile && <button onClick={() => setModal(true)}>Edit target</button>}
         {canManage && <button className="danger-text" onClick={() => remove(host.asset)}>Delete asset</button>}
-        {canExport && <button onClick={() => setShowExport(true)}>Export software</button>}
+        {canExport && !host.asset.device_profile && <button onClick={() => setShowExport(true)}>Export software</button>}
         {canExport && <button onClick={() => downloadExport(host.asset.id, 'json').catch((e) => setError(e.message))}>Export JSON</button>}
-        {canExport && <button onClick={() => downloadExport(host.asset.id, 'csv').catch((e) => setError(e.message))}>Export CSV</button>}
+        {canExport && !host.asset.device_profile && <button onClick={() => downloadExport(host.asset.id, 'csv').catch((e) => setError(e.message))}>Export CSV</button>}
       </div>}
     </div>
     {error && <div className="alert error" role="alert">{error}</div>}
     {assetId && !host && !error && <Loader />}
-    {host && <>
+    {host?.asset.device_profile && <DeviceCard key={assetId} asset={host.asset} device={host.payload.device} />}
+    {host && !host.asset.device_profile && <>
       <section className="panel host-tabs">
         <div className="tabs">
           {tabs.filter(([key]) => key !== 'automation' || canAutomation).map(([key, label]) =>

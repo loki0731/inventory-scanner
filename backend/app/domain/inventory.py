@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.normalization.device import DeviceObservation
+
 
 class CollectionStatus(StrEnum):
     SUCCESS = "SUCCESS"
@@ -105,3 +107,4 @@ class RawInventory:
     users: list[UserAccount] = field(default_factory=list)
     collector_errors: list[dict] = field(default_factory=list)
     coverage: dict[str, dict] = field(default_factory=dict)
+    device: DeviceObservation | None = None

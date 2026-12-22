@@ -456,6 +456,7 @@ def _update_users(payload: dict, previous: InventorySnapshot | None, scan: Scan)
 
 
 async def save_inventory(db: AsyncSession, scan: Scan, asset: Asset, payload: dict) -> None:
+    from app.services.device_inventory import record_device
     from app.services.software_registry_projection import update_registry
 
     await db.execute(select(Asset.id).where(Asset.id == asset.id).with_for_update())
@@ -491,6 +492,8 @@ async def save_inventory(db: AsyncSession, scan: Scan, asset: Asset, payload: di
         asset.hostname = hostname[:255]
     if "." in fqdn:
         asset.fqdn = fqdn[:255]
+    if payload.get("device") is not None:
+        await record_device(db, asset, scan, payload["device"])
     observed = payload["software"]
     devices = (payload.get("storage") or {}).get("devices", [])
     application_sources = payload.get("application_sources")

@@ -1,3 +1,4 @@
+import { DeviceCard } from './DeviceInventory';
 import { Link } from 'react-router-dom';
 import { useAccess } from '../../auth/access';
 import { useEffect, useState } from 'react';
@@ -16,7 +17,7 @@ export function AssetDetails({ id, onClose }: { id: number; onClose: () => void 
   const canInventory = useAccess('inventory:read');
   const canAutomation = useAccess('automation:read');
   const [asset, setAsset] = useState<Asset>();
-  const [inventory, setInventory] = useState<{ id: number; software: InventoryPayload['software']; history: InventoryHistoryEvent[] }>();
+  const [inventory, setInventory] = useState<{ id: number; device?: InventoryPayload['device']; software: InventoryPayload['software']; history: InventoryHistoryEvent[] }>();
   const [assetError, setAssetError] = useState('');
   const [inventoryError, setInventoryError] = useState('');
   const [showOther, setShowOther] = useState(false);
@@ -38,7 +39,7 @@ export function AssetDetails({ id, onClose }: { id: number; onClose: () => void 
         api<InventoryPayload>(`/assets/${id}/inventory`),
         api<{ items: InventoryHistoryEvent[] }>(`/assets/${id}/inventory/history?limit=50`),
       ]).then(([payload, history]) => {
-        if (current) setInventory({ id, software: payload.software, history: history.items });
+        if (current) setInventory({ id, device: payload.device, software: payload.software, history: history.items });
       }).catch((error: Error) => {
         if (current) setInventoryError(error.message);
       });
@@ -50,6 +51,11 @@ export function AssetDetails({ id, onClose }: { id: number; onClose: () => void 
   const details = inventory?.id === id ? inventory : undefined;
   if (!a) return <Modal title="Asset details" onClose={onClose}>
     {assetError ? <div className="alert error" role="alert">{assetError}</div> : <Loader />}
+  </Modal>;
+
+  if (a.device_profile) return <Modal title={a.hostname} onClose={onClose} wide>
+    {inventoryError && <p role="alert">{inventoryError}</p>}
+    <DeviceCard key={id} asset={a} device={details?.device} />
   </Modal>;
 
   const applications = details?.software.filter((item) => !item.other_software_reason) ?? [];

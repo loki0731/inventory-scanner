@@ -12,6 +12,7 @@ from app.services.software_report import (
 )
 from app.db.database import get_session
 from app.domain.inventory import upgrade_users_section
+from app.services.device_inventory import device_inventory
 from app.services.inventory_projection import inventory_software
 from app.db.models import Asset,InventoryEvent,InventorySnapshot,utcnow
 router=APIRouter(prefix="/api/v1")
@@ -28,9 +29,16 @@ async def inventory(asset_id:int,db:AsyncSession=Depends(get_session)):
 
 async def _inventory_document(db: AsyncSession, asset: Asset) -> dict:
     row = await _latest(db, asset.id)
+    if asset.device_profile:
+        equipment = await device_inventory(db, asset.id)
+        if row is None:
+            return equipment
     if row is None:
         return {"schema_version": "1.0", "software": []}
     document = {**row.payload, "software": inventory_software(asset, row, utcnow())}
+    document.pop("device", None)
+    if asset.device_profile:
+        document["device"] = equipment["device"]
     upgrade_users_section(document)
     return document
 
