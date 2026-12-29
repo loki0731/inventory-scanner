@@ -34,6 +34,7 @@ from app.domain.storage import removable_evidence
 from app.domain.task_credentials import credential_platform, task_credential_ids
 from app.connections.ssh import SSHConnection
 from app.connections.winrm import WinRMConnection
+from app.connections.network_ssh import NetworkSSHConnection
 from app.connections.base import Connection
 
 # Linux
@@ -42,6 +43,9 @@ from app.collectors.linux.users import LinuxUsersCollector
 from app.collectors.linux.dpkg import DpkgCollector
 from app.collectors.linux.rpm import RpmCollector
 from app.collectors.linux.apk import ApkCollector
+
+# Сетевое оборудование (коммутаторы/маршрутизаторы/МСЭ) — SSH CLI
+from app.collectors.network import NetworkDetectCollector, pick_network_collector
 
 # Windows — порядок соответствует этапам 1–7
 from app.collectors.windows.system import WindowsSystemCollector
@@ -325,6 +329,12 @@ async def _collect_target(asset, scan_id, started, profile, portable_paths, ids,
         if status == "SUCCESS":
             status = "PARTIAL_SUCCESS"
             payload["scan"]["status"] = status
+    elif profile == "vulnerability_scan":
+        # Заглушка: сбор полностью совпадает с full_inventory (полнота и
+        # статус не меняются) — пометка профиля лишь фиксирует точку, где
+        # позже появится кастомная/выборочная выгрузка в CVE Monitor.
+        # См. app/services/cve_monitor_export.py.
+        payload["profile"] = profile
     return ScanResult(status, error, ok, failed, payload, attempts)
 
 
@@ -376,6 +386,14 @@ async def collect_with_credential(
                 events.append(stage_event("connection", "SUCCESS", started=connection_started))
             stage = "Windows inventory collection"
             ok, failed = await _collect_windows(connection, raw_inventory, software_only=software_only)
+        elif asset.platform == "network":
+            stage = f"SSH connection to {asset.ip_address}:{credential.port or 22} (network device CLI)"
+            record_stage(stage)
+            connection = await _connect_network_ssh(asset, credential, secret)
+            if events is not None:
+                events.append(stage_event("connection", "SUCCESS", started=connection_started))
+            stage = "Network device inventory collection"
+            ok, failed = await _collect_network(connection, raw_inventory)
         else:
             raise ScanFailure("FAILED", f"Unsupported platform: {asset.platform}")
 
@@ -535,6 +553,11 @@ async def save_inventory(db: AsyncSession, scan: Scan, asset: Asset, payload: di
     if settings.cve_monitor_import_url:
         from app.db.models import SnapshotDelivery
         db.add(SnapshotDelivery(snapshot_id=snapshot.id))
+    # vulnerability_scan — заглушка для будущей кастомной выгрузки; сейчас
+    # не делает ничего поверх обычной доставки снэпшота выше. См.
+    # app/services/cve_monitor_export.py.
+    from app.services.cve_monitor_export import maybe_export_vulnerability_snapshot
+    await maybe_export_vulnerability_snapshot(asset, snapshot, scan.profile)
 
 
 async def save_unavailable_inventory(db, scan: Scan, asset: Asset) -> None:
@@ -637,6 +660,41 @@ async def _collect_windows(connection: WinRMConnection, raw: RawInventory, *, so
 
 
 # ---------------------------------------------------------------------------
+# Сетевое оборудование (коммутаторы/маршрутизаторы/МСЭ) — SSH CLI
+# ---------------------------------------------------------------------------
+
+async def _collect_network(connection: NetworkSSHConnection, raw: RawInventory) -> tuple[int, int]:
+    """Детект вендора/платформы, затем один вендор-специфичный коллектор,
+    заполняющий raw.device (DeviceObservation) за один проход."""
+    ok = failed = 0
+    try:
+        status = await _run_collector(NetworkDetectCollector(), connection, raw)
+        if status in {CollectionStatus.SUCCESS, CollectionStatus.PARTIAL}:
+            ok += 1
+        else:
+            failed += 1
+            raw.collector_errors.append({"collector": "network.detect", "error": status})
+    except Exception as exc:
+        raise ScanFailure(classify_error(exc), "Network device detection failed") from exc
+
+    collector = pick_network_collector(connection.vendor)
+    try:
+        status = await _run_collector(collector, connection, raw)
+        if status in {CollectionStatus.SUCCESS, CollectionStatus.PARTIAL, CollectionStatus.EMPTY}:
+            ok += 1
+        else:
+            failed += 1
+            raw.collector_errors.append({"collector": collector.name, "error": status})
+    except Exception as exc:
+        event(logger, logging.WARNING, "COLLECTOR_FAILED", "Collector failed", collector_id=collector.name,
+              error_code=classify_error(exc), exc_info=True)
+        failed += 1
+        raw.collector_errors.append({"collector": collector.name, "error": classify_error(exc)})
+
+    return ok, failed
+
+
+# ---------------------------------------------------------------------------
 # Connection helpers
 # ---------------------------------------------------------------------------
 
@@ -657,6 +715,40 @@ def _create_ssh(asset: Asset, credential: Credential, secret: str) -> SSHConnect
 
 async def _connect_ssh(asset: Asset, credential: Credential, secret: str) -> SSHConnection:
     conn = _create_ssh(asset, credential, secret)
+    try:
+        await asyncio.wait_for(conn.connect(), settings.ssh_connect_timeout)
+        return conn
+    except asyncio.CancelledError:
+        await conn.close()
+        raise
+    except asyncio.TimeoutError:
+        await conn.close()
+        raise ScanFailure("TIMEOUT", "SSH connection timed out")
+    except Exception:
+        try:
+            await conn.close()
+        except Exception:
+            pass
+        raise
+
+
+def _create_network_ssh(asset: Asset, credential: Credential, secret: str) -> NetworkSSHConnection:
+    if credential.type not in {"ssh_password", "ssh_private_key"}:
+        raise ScanFailure("AUTH_FAILED", "Invalid credential type for SSH")
+
+    return NetworkSSHConnection(
+        asset.ip_address,
+        credential.port or 22,
+        credential.username,
+        password=secret if credential.type == "ssh_password" else None,
+        private_key=secret if credential.type == "ssh_private_key" else None,
+        timeout=settings.ssh_connect_timeout,
+        command_timeout=settings.command_timeout,
+    )
+
+
+async def _connect_network_ssh(asset: Asset, credential: Credential, secret: str) -> NetworkSSHConnection:
+    conn = _create_network_ssh(asset, credential, secret)
     try:
         await asyncio.wait_for(conn.connect(), settings.ssh_connect_timeout)
         return conn
@@ -712,6 +804,7 @@ _COLLECTOR_SCOPES = {
     "dpkg": "Installed dpkg package database",
     "rpm": "Installed RPM package database",
     "apk": "Installed APK package database",
+    "device": "Hardware, interfaces and optics reported by the device CLI",
 }
 
 _WINDOWS_SOURCES = {
@@ -719,9 +812,18 @@ _WINDOWS_SOURCES = {
     "windows.features": ("windows_feature", "windows_capability", "driver"),
 }
 
+_NETWORK_SOURCES = {
+    "network.detect": ("system",),
+    "network.hardware": ("device",),
+}
+
 
 async def _run_collector(collector, connection, raw: RawInventory) -> CollectionStatus:
-    sources = _WINDOWS_SOURCES.get(collector.name, (collector.name.split(".", 1)[-1],))
+    sources = (
+        _WINDOWS_SOURCES.get(collector.name)
+        or _NETWORK_SOURCES.get(collector.name)
+        or (collector.name.split(".", 1)[-1],)
+    )
     before = (
         len(raw.software), len(raw.updates), len(raw.services),
         len(raw.features), len(raw.capabilities), len(raw.drivers),
@@ -729,7 +831,7 @@ async def _run_collector(collector, connection, raw: RawInventory) -> Collection
     started = monotonic()
     events = scan_events.get()
     kind = collector.name.rsplit(".", 1)[-1]
-    category = ("system" if kind == "system" else "network" if "network" in kind else
+    category = ("system" if kind in {"system", "detect"} else "network" if "network" in kind else
                 "identity" if kind in {"users", "groups"} else "hardware" if "hardware" in kind else "software")
     record_stage(collector.name)
     try:

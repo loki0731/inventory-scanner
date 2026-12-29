@@ -129,7 +129,7 @@ export function TaskDetails({ task, onEdit, onRerun }: {
       </div>
       <dl className="task-configuration">
         <dt>Configured targets</dt><dd><code>{task.targets}</code></dd>
-        <dt>Platform</dt><dd>{task.platform ? (task.platform === 'windows' ? 'Windows / WinRM' : 'Linux / SSH') : 'Automatic'}</dd>
+        <dt>Platform</dt><dd>{task.platform ? (task.platform === 'windows' ? 'Windows / WinRM' : task.platform === 'network' ? 'Network device / SSH' : 'Linux / SSH') : 'Automatic'}</dd>
         <dt>Profile</dt><dd>{formatStatus(task.profile || 'full_inventory')}</dd>
         <dt>Segment</dt><dd>{task.segment || 'default'}</dd>
         <dt>Weekly schedule</dt><dd>{formatSchedule(task.schedule ?? null)}</dd>

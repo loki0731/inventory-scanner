@@ -16,6 +16,7 @@ from app.api.automation_scripts import router as automation_scripts_router
 from app.api.credentials import router as credentials_router
 from app.api.scans import router as scans_router
 from app.api.scan_tasks import router as scan_tasks_router
+from app.api.discovery import router as discovery_router
 from app.api.inventory import router as inventory_router
 from app.api.inventory_export import router as inventory_export_router
 from app.api.report_builder import router as report_builder_router
@@ -75,6 +76,7 @@ routers = [
     credentials_router,
     scans_router,
     scan_tasks_router,
+    discovery_router,
     inventory_router,
     inventory_export_router,
     software_registry_router,

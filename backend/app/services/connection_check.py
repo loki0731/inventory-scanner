@@ -7,7 +7,7 @@ from app.core.config import settings
 from app.core.security import decrypt_secret
 from app.db.models import Asset, Credential
 from app.services.errors import classify_error
-from app.services.scan_service import _create_ssh, _create_winrm
+from app.services.scan_service import _create_ssh, _create_winrm, _create_network_ssh
 
 STAGES = ("connection", "authentication", "command", "parse")
 _LIMIT = asyncio.Semaphore(5)
@@ -40,7 +40,10 @@ async def check_connection(asset: Asset, credential: Credential, *, secret: str 
         connection = None
         try:
             secret = secret if secret is not None else decrypt_secret(credential.encrypted_secret)
-            make_connection = _create_winrm if asset.platform == "windows" else _create_ssh
+            make_connection = (
+                _create_winrm if asset.platform == "windows"
+                else _create_network_ssh if asset.platform == "network" else _create_ssh
+            )
             connection = make_connection(asset, credential, secret)
             timeout = settings.winrm_connect_timeout if asset.platform == "windows" else settings.ssh_connect_timeout
             await _open_tcp(asset.ip_address, connection.port, timeout)
@@ -51,7 +54,14 @@ async def check_connection(asset: Asset, credential: Credential, *, secret: str 
             stages.append({"stage": stage, "status": "SUCCESS", "duration_ms": round((monotonic() - started) * 1000)})
 
             stage, started = "command", monotonic()
-            response = await connection.run(_WINDOWS_COMMAND if asset.platform == "windows" else "hostname")
+            if asset.platform == "windows":
+                response = await connection.run(_WINDOWS_COMMAND)
+            elif asset.platform == "network":
+                # Приглашение CLI (и hostname из него) уже получено при
+                # установлении интерактивной SSH-сессии — отдельной команды не требуется.
+                response = connection.hostname or ""
+            else:
+                response = await connection.run("hostname")
             stages.append({"stage": stage, "status": "SUCCESS", "duration_ms": round((monotonic() - started) * 1000)})
 
             stage, started = "parse", monotonic()

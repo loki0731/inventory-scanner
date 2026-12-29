@@ -10,7 +10,7 @@ export type Asset = {
   hostname: string;
   fqdn?: string | null;
   ip_address: string;
-  platform: 'linux' | 'windows' | 'imported';
+  platform: 'linux' | 'windows' | 'network' | 'imported';
   device_profile?: Record<string, string> | null;
   inventory_updated_at?: string | null;
   credential_id?: number | null;
@@ -33,7 +33,7 @@ export type AutomationScript = {
   id: number;
   name: string;
   description?: string | null;
-  platform: 'linux' | 'windows';
+  platform: 'linux' | 'windows' | 'network';
   interpreter: string;
   content: string;
   timeout: number;
@@ -200,7 +200,26 @@ export type AuditEvent = {
 };
 
 export type Paginated<T> = { items: T[]; total?: number };
-export type CollectionProfile = 'discovery' | 'connection_check' | 'software_inventory' | 'full_inventory';
+export type CollectionProfile =
+  | 'host_discovery' // не профиль ScanTask — отдельный POST /discovery-runs, см. TaskEditor
+  | 'discovery' | 'connection_check' | 'software_inventory' | 'full_inventory' | 'vulnerability_scan';
+
+export type DiscoveryHostResult = { ip_address: string; alive: boolean; reason: string | null; rechecked: boolean };
+
+export type DiscoveryRun = {
+  id: number;
+  name: string | null;
+  targets: string;
+  status: 'RUNNING' | 'SUCCESS' | 'FAILED';
+  total: number;
+  alive_count: number;
+  false_positive_guard: boolean;
+  results: DiscoveryHostResult[] | null;
+  error: string | null;
+  correlation_id: string | null;
+  started_at: string;
+  finished_at: string | null;
+};
 
 export type ScanTaskSettings = {
   segment?: string;
@@ -210,7 +229,7 @@ export type ScanTaskSettings = {
   max_concurrent?: number;
   name: string;
   targets: string;
-  platform: 'linux' | 'windows' | null;
+  platform: 'linux' | 'windows' | 'network' | null;
   credential_id: number | null;
   credential_ids?: number[];
   projects: string[];

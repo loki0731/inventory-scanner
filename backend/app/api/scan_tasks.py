@@ -45,7 +45,12 @@ class TaskConfiguration(BulkScanCreate):
     platform: Platform | None = None
     credential_id: int | None = Field(default=None, gt=0)
     credential_ids: list[Annotated[int, Field(gt=0)]] | None = None
-    profile: Literal["full_inventory", "software_inventory", "connection_check", "discovery"] = "full_inventory"
+    # vulnerability_scan — заглушка (см. app/services/cve_monitor_export.py):
+    # сбор идентичен full_inventory, маркировка профиля зафиксирует точку
+    # для будущей выборочной/кастомной отправки в CVE Monitor.
+    profile: Literal[
+        "full_inventory", "software_inventory", "connection_check", "discovery", "vulnerability_scan",
+    ] = "full_inventory"
     schedule: WeeklySchedule | None = None
     max_concurrent: int = Field(default=5, ge=1, le=50)
     projects: list[Label] = Field(default_factory=list, max_length=1)

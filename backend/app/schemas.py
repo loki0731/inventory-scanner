@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, IPvAnyAddress, StringConstrai
 class Platform(str, Enum):
     linux = "linux"
     windows = "windows"
+    network = "network"
 
 
 class CredentialType(str, Enum):

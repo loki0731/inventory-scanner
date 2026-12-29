@@ -320,3 +320,25 @@ class DatabaseProductCatalog(Base):
     product_name: Mapped[str] = mapped_column(String(255), primary_key=True)
     publisher: Mapped[str] = mapped_column(String(255))
     description: Mapped[str] = mapped_column(Text)
+
+
+class DiscoveryRun(Base):
+    """Самостоятельный прогон host discovery (nmap -sn, без учётных данных).
+
+    Отдельная сущность — чтобы не нагружать Scan/ScanTask (которые завязаны
+    на Asset/Credential) историей чисто сетевых live/dead прогонов."""
+    __tablename__ = "discovery_runs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str | None] = mapped_column(String(160))
+    targets: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), default="RUNNING", server_default="RUNNING")
+    total: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    alive_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    false_positive_guard: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
+    # [{"ip_address":, "alive":, "reason":, "rechecked":}, ...] — см. HostProbeResult
+    results: Mapped[list | None] = mapped_column(JSONB(none_as_null=True))
+    error: Mapped[str | None] = mapped_column(Text)
+    correlation_id: Mapped[str | None] = mapped_column(String(64))
+    created_by: Mapped[str | None] = mapped_column(String(255))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

@@ -91,9 +91,10 @@ export function AssetModal({ asset, initialProject, onClose, onSaved }: { asset:
           <input value={form.fqdn} onChange={(e) => setForm({ ...form, fqdn: e.target.value })} />
         </Field>
         <Field label="Platform">
-          <select value={form.platform} onChange={(e) => setForm({ ...form, platform: e.target.value as 'linux' | 'windows' })}>
+          <select value={form.platform} onChange={(e) => setForm({ ...form, platform: e.target.value as 'linux' | 'windows' | 'network' })}>
             <option value="linux">Linux / SSH</option>
             <option value="windows">Windows / WinRM</option>
+            <option value="network">Network device / SSH</option>
           </select>
         </Field>
         <Field label="Credential">
