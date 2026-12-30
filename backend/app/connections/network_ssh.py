@@ -19,6 +19,7 @@ import re
 import asyncssh
 
 from .base import Connection
+from .legacy_ssh import legacy_kex_algs
 
 # Приглашение CLI обычно выглядит как "hostname#", "hostname>", "hostname(config)#"
 # или вложенные "[hostname] "-формы (Huawei). Хвост строки после всех ESC-последовательностей.
@@ -51,6 +52,8 @@ class NetworkSSHConnection(Connection):
             kwargs["password"] = self.password
         if self.private_key is not None:
             kwargs["client_keys"] = [asyncssh.import_private_key(self.private_key)]
+        if kex := legacy_kex_algs():
+            kwargs["kex_algs"] = kex
         self.conn = await asyncssh.connect(**kwargs)
         # command=None -> запрос shell-сессии с псевдотерминалом вместо exec-канала
         self.process = await self.conn.create_process(

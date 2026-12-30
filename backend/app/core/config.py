@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     scanner_version: str = "1.0.0"
     max_concurrent_scans: int = Field(default=5, ge=1, le=100)
     ssh_connect_timeout: float = Field(default=10, gt=0)
+    ssh_legacy_kex: bool = False
     winrm_connect_timeout: float = Field(default=15, gt=0)
     command_timeout: float = Field(default=30, gt=0)
     scan_timeout: float = Field(default=300, gt=0)
